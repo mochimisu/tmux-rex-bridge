@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.result*
+result
+result-*
+.direnv/
+.venv/
+.AGENTS.LOCAL.md
