@@ -9,10 +9,15 @@
 }:
 stdenvNoCC.mkDerivation {
   pname = "tmux-rex-bridge";
-  version = "2.1.0";
+  version = "2.1.1";
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [../bridge ../tmux_rex ../rex.zsh ../tmux.conf];
+    fileset = lib.fileset.unions [
+      ../bridge
+      (lib.fileset.fileFilter (file: file.hasExt "py") ../tmux_rex)
+      ../rex.zsh
+      ../tmux.conf
+    ];
   };
   nativeBuildInputs = [makeWrapper];
   dontBuild = true;
@@ -20,6 +25,9 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/libexec" "$out/share/tmux-rex-bridge"
     cp -r bridge tmux_rex "$out/libexec/"
+    # The store is read-only at runtime. Compile once so each per-window
+    # process can start without allocating a compiler for the same modules.
+    ${python3}/bin/python3 -Es -m compileall -q --invalidation-mode checked-hash "$out/libexec/tmux_rex"
     install -m644 rex.zsh "$out/share/tmux-rex-bridge/interactive.sh"
     install -m644 tmux.conf "$out/share/tmux-rex-bridge/tmux.conf"
     makeWrapper ${python3}/bin/python3 "$out/bin/tmux-rex-bridge" \

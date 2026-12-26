@@ -11,7 +11,6 @@ import sys
 
 from .backends import Unavailable
 from .common import connect
-from .controller import Controller
 from .relay import relay
 
 
@@ -22,6 +21,9 @@ def session_name(value):
 
 
 async def daemon(args):
+    # Only the watcher needs the controller, planner and sizing monitor.
+    from .controller import Controller
+
     current = asyncio.current_task()
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, current.cancel)
