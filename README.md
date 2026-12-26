@@ -45,7 +45,7 @@ You can also set these options under `services.tmux-rex-bridge`.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `session` | `null` | Adopt the single normal tmux session. Set a name if you have several. |
+| `session` | `null` | Adopt the sole normal tmux session on first use. Set a name if you have several. |
 | `createSession` | `true` | Start a detached session when needed. The default name is `0`. Set false to wait for an existing session. |
 | `tailscale.enable` | `false` | Enable Rex's built-in owner-only Tailscale listener. |
 | `tailscale.hostname` | `rex-%l` on Linux | systemd expands the short hostname. macOS uses the configured hostname or username. |
@@ -60,25 +60,46 @@ For remote access, enable Tailscale, activate the configuration and run `rex ser
 3. Create a window in tmux. A background Rex tab appears. Create an interactive tab or split in the managed Rex session to add a tmux window. Custom commands that bypass interactive shell startup remain independent.
 4. Move or zoom the Rex panes. The desktop retains its own window selection. A split **inside** a tmux window stays inside one Rex terminal.
 
+The bridge follows a renamed source by identity and remembers its name across restarts. If the source disappears, the remembered name becomes the target for recreation or adoption. A different surviving session stays private. Set `session` explicitly if you reuse names for different work.
+
+### Upgrading a running server
+
+Home Manager installs the tmux settings for new servers. After activating an upgrade, reload the generated config once in an existing server so the desktop session-switch keys skip internal views. The usual Home Manager path is
+
+```sh
+tmux source-file "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
+```
+
+This applies all your tmux settings. To load only the bridge defaults from a checkout, use `tmux source-file ./tmux.conf`. The module places these defaults before your own bindings. Redefining prefix + `(`, `)` or `L` replaces the corresponding guard.
+
+The controller upgrades verified 2.0 views in place. If the old terminal has switched away from its intended window, the controller retires that view and opens a fresh one for the original job. Inspect `legacy_relay` and `upgrade_error` in `status` for views it could not verify.
+
 ### Close and recover
 
 Closing a tmux window ends its mirrored terminal. Closing a Rex block moves the corresponding window out of the main tmux session into a recovery session. Its processes keep running. Rex can hold an undoable close for about a minute before reporting the final close. A disconnect or a missing snapshot alone never authorizes removal.
 
-Use `tmux list-windows -a -F '#{session_name} #{window_id} #{window_name}'` to find a window under `rx-closed-…`, then run `tmux-rex-bridge recover @12` with its window ID. If only the last source window remains, it stays in the source session. Use `tmux-rex-bridge restore` to show it again. Close the actual shell when you want its job to end.
+Run `tmux-rex-bridge status` and look under `recoverable`. Use `tmux-rex-bridge recover @12` with the listed window ID. Recovery covers archived windows and jobs left in detached internal sessions, including those from an earlier source recorded in this registry. Close the actual shell to end a job.
+
+The last source window stays in place when you close its Rex tab. It appears as `parked` and remains hidden even when you create other windows. Use `tmux-rex-bridge restore` to show it again.
+
+Moving a tab to another Rex session keeps the original job and block linked. Automatic sizing follows the managed session only. Closing a transferred view outside that session causes the bridge to reopen its mirror in the managed session.
 
 ### Sizing and terminal behavior
 
 Each window has one character grid. The module defaults to `window-size latest` and `aggressive-resize on`. The most recently active eligible viewer controls a shared grid. Visible Rex tiles for different tmux windows can each use their own dimensions. A background view keeps rendering, with its influence on sizing disabled.
 
-Rex clients can select a tab locally. The bridge uses terminal focus reports, app connection state, size requests and the Rex layout to infer which views to size. A client that omits focus reports or sends background sizes can produce ambiguous hints. Full native history still belongs to tmux. Use tmux copy mode for older output.
+Typing is never required to connect a tab. Rex clients can select a tab locally. The bridge uses terminal focus reports, app connections, size requests and the Rex layout to infer which views to size. Explicit focus takes priority. Once a tab loses focus, a background resize alone cannot reclaim the grid. Clients that omit focus reports and multiple devices sharing one terminal can still give ambiguous signals.
+
+Use Rex to switch tabs. Inside a Rex terminal, a separate tmux key table keeps input on its assigned window. It recognizes the source prefix, copy mode, paste, mouse selection, pane navigation, splits, zoom and resizing. Prefix + `c` creates a background window in the source session. Prefix + `!` breaks out a pane there. The view does not inherit arbitrary custom desktop key bindings. Use tmux copy mode for full scrollback.
 
 Rex sees the terminal running the tmux client. Features that inspect the foreground process, working directory or ports can describe the client or relay. Use normal tmux features to inspect the program inside the window.
 
 ## Operations
 
-- `tmux-rex-bridge status` lists live bindings, sizing eligibility and the event streams. On Linux check `systemctl --user status tmux-rex-bridge` and `journalctl --user -u tmux-rex-bridge`.
+- `tmux-rex-bridge status` lists bindings, sizing, event streams and recoverable jobs. `ready` means the controller can accept joins. `healthy` also checks both streams, unpaired terminals, recovery and per-window errors. For example, a Rex window limit can block one mirror while all other terminals continue working. On Linux check `systemctl --user status tmux-rex-bridge` and `journalctl --user -u tmux-rex-bridge`.
 - `tmux-rex-bridge restore` asks the single writer to reconcile. It does not send commands into existing terminals.
 - If a mapped terminal restarts as a plain login shell and fails to rejoin for 30 seconds, the controller leaves the shell alone and opens a fresh mirror. Check `independent_shells` in the status output and fix shell startup before the next Rex restart.
+- Rex may restore a custom command as an ordinary login shell. Unrecognized terminals already present at the first snapshot after a Rex restart remain independent. Open a new interactive tab after `ready` if you want a new tmux window.
 - `systemctl --user restart tmux-rex-bridge` restarts the Linux controller. The native terminal clients reconnect. Restarting Rex interrupts clients and restores its sessions via the login shell. The backing tmux processes survive independently.
 - A reboot or tmux server exit ends the shells running under that server. New sessions get a fresh generation. A surviving Rex session label alone is never proof of ownership.
 - To stop mirroring, stop the watcher, then close the managed Rex session. The main tmux windows stay alive. Disable the module for permanent removal. Keep the registry until migration is complete.
@@ -87,11 +108,13 @@ Rex sees the terminal running the tmux client. Features that inspect the foregro
 
 One controller holds a per-user lock and an atomically replaced registry under `$XDG_STATE_HOME/tmux-rex-bridge` (default `~/.local/state/tmux-rex-bridge`). Random identities on the tmux source and windows survive index changes. The registry records the Rex host, instance, session and block IDs, in-flight creation receipts and confirmed close requests. A private local socket carries control messages only.
 
-The controller consumes tmux control-mode notifications and `rex events --all --json`. It coalesces bursts and performs a slower consistency check to repair missed events. Each Rex block runs a native tmux client linked to one window. A companion no-output control client keeps tmux's `ignore-size` behavior effective even when the last desktop disconnects. Temporary `rx-…` sessions appear in session listings. An ordinary desktop attachment to one is routed back to the source session with its normal status bar.
+The controller consumes tmux control-mode notifications and `rex events --all --json`. It coalesces bursts and performs a slower consistency check to repair missed events. A per-window planner compares a snapshot with confirmed close requests, live clients and block ownership. Uncertain ownership delays a close. Size collection runs separately with bounded concurrency and independent retries.
+
+Each Rex block runs a native tmux client linked to one window. A companion no-output control client keeps tmux's `ignore-size` behavior effective even when the last desktop disconnects. Temporary `rx-…` sessions appear in session listings. An ordinary desktop attachment to one is routed back to the source session with its normal status bar.
 
 ## Development
 
-Use Python 3.11+, tmux 3.8+, Zsh and Rex. Run `./bridge watch --session work --no-create` for a foreground trial. For standalone shell integration, source `rex.zsh` from interactive Zsh or Bash with `tmux-rex-bridge` on PATH, or set `TRB_EXECUTABLE` to the absolute path to `bridge`. Keep the same socket and state paths in the daemon and the Rex server environment.
+Use Python 3.11+, tmux 3.8+, Zsh, Bash and Rex. Run `./bridge watch --session work --no-create` for a foreground trial. For standalone shell integration, source `rex.zsh` from interactive Zsh or Bash with `tmux-rex-bridge` on PATH, or set `TRB_EXECUTABLE` to the absolute path to `bridge`. Load `tmux.conf` in tmux. Keep the same socket and state paths in the daemon and the Rex server environment.
 
 For an isolated instance set `TRB_TMUX_SOCKET`, `REX_SERVER`, `TRB_STATE_DIR` and `TRB_RUNTIME_DIR` in both environments. Use private directories (mode 0700). A second controller cannot take over an active registry or control socket.
 
@@ -101,4 +124,4 @@ nix flake check
 python3 -B -m unittest discover -s tests -v
 ```
 
-The integration suite uses temporary homes, independent Unix sockets, real Rex and tmux servers, and pseudo-terminals. It does not require a phone, network listener, Tailscale key or access to an existing session.
+Direct Python tests require the `websockets` package with `websockets.sync.client.unix_connect`. The flake check supplies this test dependency. The integration suite uses temporary homes, independent Unix sockets, real Rex and tmux servers, pseudo-terminals and an app protocol client. It does not require a phone, network listener, Tailscale key or access to an existing session.

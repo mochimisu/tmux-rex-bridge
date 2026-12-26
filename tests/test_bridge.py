@@ -11,6 +11,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -61,24 +62,24 @@ class Sandbox(unittest.TestCase):
         self.sock = self.home / "tmux.sock"
         self.rex_address = "unix://" + str(self.home / "rex.sock")
         self.daemon_socket = self.home / "runtime/daemon.sock"
-        self.env = dict(
-            PATH=os.environ["PATH"],
-            HOME=tmp.name,
-            TERM="xterm-256color",
-            TRB_TMUX=shutil.which("tmux"),
-            TRB_REX=shutil.which("rex"),
-            LANG="C.UTF-8",
-            SHELL=shutil.which("zsh"),
-            TRB_EXECUTABLE=BRIDGE,
-            XDG_CONFIG_HOME=str(self.home / "config"),
-            XDG_STATE_HOME=str(self.home / "state"),
-            XDG_RUNTIME_DIR=tmp.name,
-            TMPDIR=tmp.name,
-            TMUX_TMPDIR=tmp.name,
-            REX_SERVER=self.rex_address,
-            TRB_TMUX_SOCKET=str(self.sock),
-            TRB_RUNTIME_DIR=str(self.daemon_socket.parent),
-        )
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": tmp.name,
+            "TERM": "xterm-256color",
+            "TRB_TMUX": shutil.which("tmux"),
+            "TRB_REX": shutil.which("rex"),
+            "LANG": "C.UTF-8",
+            "SHELL": shutil.which("zsh"),
+            "TRB_EXECUTABLE": BRIDGE,
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "XDG_STATE_HOME": str(self.home / "state"),
+            "XDG_RUNTIME_DIR": tmp.name,
+            "TMPDIR": tmp.name,
+            "TMUX_TMPDIR": tmp.name,
+            "REX_SERVER": self.rex_address,
+            "TRB_TMUX_SOCKET": str(self.sock),
+            "TRB_RUNTIME_DIR": str(self.daemon_socket.parent),
+        }
         self.home.joinpath(".tmux.conf").write_text(
             "set -g window-size latest\nset -g aggressive-resize on\nset -g status on\n"
         )
@@ -89,7 +90,13 @@ class Sandbox(unittest.TestCase):
 
     def run_cmd(self, *args, check=True):
         result = subprocess.run(
-            args, env=self.env, cwd=self.home, text=True, capture_output=True, timeout=12
+            args,
+            env=self.env,
+            cwd=self.home,
+            text=True,
+            capture_output=True,
+            timeout=12,
+            check=False,
         )
         if check and result.returncode:
             raise subprocess.CalledProcessError(
@@ -186,18 +193,28 @@ class Sandbox(unittest.TestCase):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         resize(master, 145, 53)
+        return master, self.terminal(slave, ["tmux", "-S", self.sock, "attach-session", *args])
+
+    def terminal(self, slave, args, **env):
+        # Establish a controlling terminal in a fresh interpreter. A Python
+        # preexec callback is unsafe if another test still has a reader thread.
+        program = (
+            "import fcntl, os, sys, termios\n"
+            "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+            "os.execvp(sys.argv[1], sys.argv[1:])"
+        )
         process = subprocess.Popen(
-            ["tmux", "-S", self.sock, "attach-session", *args],
+            [sys.executable, "-EsB", "-c", program, *args],
             stdin=slave,
             stdout=slave,
             stderr=slave,
-            env=self.env,
-            preexec_fn=controlling_tty,
+            env={**self.env, **env},
+            start_new_session=True,
             cwd=self.home,
         )
         os.close(slave)
         self.addCleanup(stop, process)
-        return master, process
+        return process
 
     def client_info(self, process):
         raw = self.tmux("list-clients", "-F", "#{client_pid} #{session_name} #{status}")

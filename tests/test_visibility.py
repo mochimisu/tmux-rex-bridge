@@ -76,6 +76,23 @@ class VisibilityTest(unittest.TestCase):
         self.view.update_apps([self.phone])
         self.assertFalse(self.view.targets(self.layout))
 
+    def test_background_siblings_cannot_replace_a_different_hint(self):
+        self.view.report("a", "client-focus-in", self.layout)
+        self.view.report("a", "client-focus-out", self.layout)
+        self.view.resize("p", "c")
+        self.view.report("a", "client-active", self.layout)
+        self.view.resize("p", "b")
+        self.view.report("a", "client-focus-out", self.layout)
+        self.assertEqual(self.view.targets(self.layout), {"c"})
+        self.view.report("b", "client-focus-in", self.layout)
+        self.assertEqual(self.view.targets(self.layout), {"a", "b"})
+
+    def test_late_blur_still_suppresses_background_activity(self):
+        for block, event in (("a", "in"), ("c", "in"), ("a", "out"), ("c", "out")):
+            self.view.report(block, "client-focus-" + event, self.layout)
+        self.view.resize("p", "a")
+        self.assertFalse(self.view.targets(self.layout))
+
 
 class RegistryTest(unittest.TestCase):
     def test_server_environment_matches_the_user_socket(self):

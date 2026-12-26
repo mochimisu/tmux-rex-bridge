@@ -6,14 +6,13 @@
   tmux,
   rexPackage,
   coreutils,
-  secureSocket ? false,
 }:
 stdenvNoCC.mkDerivation {
   pname = "tmux-rex-bridge";
-  version = "2.0.0";
+  version = "2.1.0";
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [../bridge ../tmux_rex ../rex.zsh];
+    fileset = lib.fileset.unions [../bridge ../tmux_rex ../rex.zsh ../tmux.conf];
   };
   nativeBuildInputs = [makeWrapper];
   dontBuild = true;
@@ -22,11 +21,11 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$out/libexec" "$out/share/tmux-rex-bridge"
     cp -r bridge tmux_rex "$out/libexec/"
     install -m644 rex.zsh "$out/share/tmux-rex-bridge/interactive.sh"
+    install -m644 tmux.conf "$out/share/tmux-rex-bridge/tmux.conf"
     makeWrapper ${python3}/bin/python3 "$out/bin/tmux-rex-bridge" \
       --add-flags "-EsB $out/libexec/bridge" \
       --set TRB_EXECUTABLE "$out/bin/tmux-rex-bridge" \
       --set TRB_TMUX "${lib.getExe tmux}" \
-      --set TRB_SECURE_SOCKET "${lib.boolToString secureSocket}" \
       --set TRB_REX "${rexPackage}/bin/rex" \
       --suffix PATH : "${lib.makeBinPath [coreutils]}"
     runHook postInstall

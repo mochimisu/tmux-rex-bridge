@@ -6,6 +6,8 @@
   ...
 }: let
   cfg = config.services.tmux-rex-bridge;
+  host = osConfig.networking.hostName or null;
+  secure = isLinux && config.programs.tmux.secureSocket;
   inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
   inherit (lib) mkIf mkOption types;
   rex = config.programs.rex.package;
@@ -17,7 +19,7 @@
     ++ lib.optional isLinux "--scope";
   hook = ''
     if [[ -n ''${REX_BLOCK:-} && -z ''${TMUX:-} ]]; then
-      TRB_EXECUTABLE=${lib.escapeShellArg bin} source ${cfg.package}/share/tmux-rex-bridge/interactive.sh
+      TRB_SECURE_SOCKET=${lib.boolToString secure} TRB_EXECUTABLE=${lib.escapeShellArg bin} source ${cfg.package}/share/tmux-rex-bridge/interactive.sh
     fi
   '';
   launch = args: {
@@ -37,7 +39,6 @@ in {
       default = pkgs.callPackage ./package.nix {
         rexPackage = rex;
         tmux = config.programs.tmux.package;
-        secureSocket = isLinux && config.programs.tmux.secureSocket;
       };
       defaultText = lib.literalExpression "tmux-rex-bridge";
       description = "Bridge package built with the configured Rex and tmux clients.";
@@ -59,7 +60,11 @@ in {
         default =
           if isLinux
           then "rex-%l"
-          else "rex-${osConfig.networking.hostName or config.home.username}";
+          else "rex-${
+            if host == null || host == ""
+            then config.home.username
+            else host
+          }";
         description = "Tailscale device name. systemd expands %l to the short hostname.";
       };
     };
@@ -74,10 +79,7 @@ in {
         }
       ];
       programs.tmux.enable = true;
-      programs.tmux.extraConfig = lib.mkBefore ''
-        set-window-option -g aggressive-resize on
-        set-window-option -g window-size latest
-      '';
+      programs.tmux.extraConfig = lib.mkBefore (builtins.readFile ../tmux.conf);
       programs.rex.enable = true;
       programs.rex.sshGuard = lib.mkDefault config.programs.ssh.enable;
       home.packages = [cfg.package];
@@ -101,6 +103,9 @@ in {
         };
         Service = {
           ExecStart = lib.escapeShellArgs watch;
+          # The controller passes the resolved socket to its relays. An
+          # overridden package must see the same server as login shells.
+          Environment = lib.optional secure "TMUX_TMPDIR=%t";
           Restart = "on-failure";
           RestartSec = 3;
           TimeoutStopSec = 10;

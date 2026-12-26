@@ -65,6 +65,7 @@ class Source:
     session: str
     generation: str
     name: str
+    socket: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,33 +89,38 @@ async def sources():
         lines = await tmux(
             "list-sessions",
             "-F",
-            "#{session_id}\t#{@trb_generation}\t#{@trb_internal}\t#{session_name}",
+            "#{session_id}\t#{@trb_generation}\t#{@trb_internal}\t#{socket_path}\t#{session_name}",
         )
     except NoTmuxServer:
         return []
     result = []
     for row in lines.split("\n"):
-        sid, generation, internal, name = row.split("\t", 3)
+        sid, generation, internal, path, name = row.split("\t", 4)
         if not internal and not re.fullmatch(r"rx-(closed-\d+|[a-f0-9]{10})", name):
-            result.append(Source(sid, generation, name))
+            result.append(Source(sid, generation, name, path))
     return result
 
 
-async def source(config, previous):
+async def source(config, previous, remembered=None):
     sessions = await sources()
     if previous and not config.session:
         for candidate in sessions:
             if candidate.generation == previous:
                 return candidate
-    matched = [s for s in sessions if s.name == config.session]
-    if not matched and not config.session:
+    # Adopt a sole session only on first use. An unrelated surviving session
+    # must never silently become remotely visible if our source disappears.
+    preferred = config.session or remembered
+    matched = [s for s in sessions if s.name == preferred]
+    if not matched and not preferred:
+        if previous and sessions:
+            raise Unavailable("Original tmux session missing. Configure a source session name.")
         if len(sessions) > 1:
             raise Unavailable("Several tmux sessions found. Configure a source session name.")
         matched = sessions
     if not matched:
         if not config.create:
             raise Unavailable("Waiting for a tmux session")
-        name = config.session or "0"
+        name = preferred or "0"
         argv = tmux_command("new-session", "-d", "-s", name, "-c", str(Path.home()))
         if config.scope:
             # Keep the tmux server and its shells outside the watcher's cgroup.
@@ -128,7 +134,7 @@ async def source(config, previous):
         return target
     generation = token()
     await tmux("set-option", "-t", target.session, "@trb_generation", generation)
-    return Source(target.session, generation, target.name)
+    return Source(target.session, generation, target.name, target.socket)
 
 
 async def windows(src, *, tag=True):
@@ -149,6 +155,20 @@ async def windows(src, *, tag=True):
             raise Unavailable("Duplicate tmux window identity")
         found[key] = Window(wid, key, title(f"{index} · {name}"))
     return found
+
+
+async def live_views():
+    """Window keys with a real terminal still attached to a view session.
+
+    The controller may have just restarted. A surviving native tmux client
+    remains authoritative even while its relay is between connection retries.
+    """
+    rows = await tmux("list-clients", "-F", "#{@trb_internal} #{@trb_key} #{client_tty}")
+    return {
+        fields[1]
+        for row in rows.splitlines()
+        if len(fields := row.split()) == 3 and fields[0] == "view" and valid_key(fields[1])
+    }
 
 
 async def create_window(src, key, cwd):
@@ -180,23 +200,60 @@ async def create_window(src, key, cwd):
     return (await windows(src))[key]
 
 
+def desktop_redirect(source, tty=None):
+    # A desktop can already have switched away by the time a hook runs.
+    # Check that the moving client still occupies the internal session and
+    # target it by name. Other clients, including the relay, stay put.
+    still_here = "#{L:#{?#{&&:#{==:#{client_name},#{hook_client}},#{==:#{client_session},#{hook_session_name}}},1,}}"
+    external = "#{m:/dev/*,#{hook_client}}"
+    if tty:
+        external = f"#{{&&:{external},#{{!=:#{{hook_client}},{tty}}}}}"
+    foreign = f"#{{&&:{external},{still_here}}}"
+    return (
+        f"if-shell -F '{foreign}' "
+        f"{{ run-shell -C 'switch-client -E -c #{{q/a:hook_client}} -t {source}' }}"
+    )
+
+
+PLACEHOLDER = "#{pane_id}:#{pane_pid}"
+
+
+def finish_placeholder(receipt):
+    """End only the original sleep process after adding a window without -k.
+
+    An after-new-session hook can immediately insert, switch, split or
+    renumber windows. A pane ID alone can also survive a respawn.
+    """
+    if not re.fullmatch(r"%\d+:\d+", receipt):
+        raise Unavailable("Missing tmux placeholder identity")
+    pane, pid = receipt.split(":")
+    return ["if-shell", "-Ft", pane, f"#{{==:#{{pane_pid}},{pid}}}", f"kill-pane -t {pane}"]
+
+
 async def archive(src, window):
     """Remove a closed view's link from the main workspace, preserving the job."""
     archive_name = "rx-closed-" + src.generation[:10]
     target = src.session + ":" + window.wid
     rows = await tmux("list-sessions", "-F", "#{@trb_internal}\t#{session_name}")
+    cleanup = []
     if not any(
         row == "archive-" + src.generation + "\t" + archive_name for row in rows.splitlines()
     ):
-        slot = await tmux(
+        receipt = await tmux(
             "new-session",
             "-dP",
             "-F",
-            "#{window_index}",
+            PLACEHOLDER,
             "-s",
             archive_name,
             shutil.which("sleep") or "sleep",
             "30",
+            ";",
+            "set-option",
+            "-t",
+            archive_name,
+            "destroy-unattached",
+            "off",
             ";",
             "set-option",
             "-t",
@@ -208,13 +265,15 @@ async def archive(src, window):
             "-t",
             archive_name,
             "client-attached",
-            f"switch-client -E -t {src.session}",
+            desktop_redirect(src.session),
+            ";",
+            "set-hook",
+            "-t",
+            archive_name,
+            "client-session-changed",
+            desktop_redirect(src.session),
         )
-        dst = archive_name + ":" + slot
-        flags = "-dk"
-    else:
-        dst = archive_name + ":"
-        flags = "-d"
+        cleanup = [";", *finish_placeholder(receipt)]
     # Revalidate inside the server on the very command that moves the window.
     identity = (
         "#{&&:#{==:#{@trb_key}," + window.key + "},#{==:#{@trb_generation}," + src.generation + "}}"
@@ -223,28 +282,106 @@ async def archive(src, window):
     # A check inside this command queue protects the last live source.
     condition = "#{&&:#{>:#{session_windows},1}," + identity + "}"
     await tmux(
-        "if-shell", "-Ft", target, condition, f"move-window {flags} -s '{target}' -t '{dst}'"
+        "if-shell",
+        "-Ft",
+        target,
+        condition,
+        f"move-window -d -s '{target}' -t '{archive_name}:'",
+        *cleanup,
     )
     if window.key in await windows(src, tag=False):
         raise Unavailable("Window moved or changed during close")
 
 
-async def restore_window(src, wid):
+@dataclass(frozen=True)
+class Recovery:
+    sid: str
+    wid: str
+    generation: str
+    orphan: bool
+
+    def guard(self):
+        if self.orphan:
+            return (
+                "#{&&:#{==:#{@trb_internal},view},"
+                "#{&&:#{==:#{session_attached},0},#{==:#{@trb_origin}," + self.generation + "}}}"
+            )
+        return "#{==:#{@trb_internal},archive-" + self.generation + "}"
+
+
+async def recoverable(generations):
+    """Only consider recovery sessions created by this registry's generations."""
+    fmt = (
+        "#{session_id}\t#{window_id}\t#{@trb_internal}\t#{@trb_origin}\t#{@trb_view}"
+        "\t#{session_attached}\t#{window_linked}\t#{@trb_key}\t#{session_name}"
+    )
+    rows = await tmux("list-windows", "-a", "-F", fmt)
+    result = {}
+    for row in rows.splitlines():
+        sid, wid, internal, origin, bound, clients, linked, key, name = row.split("\t", 8)
+        if internal == "view":
+            if clients != "0" or not valid_key(bound) or origin not in generations:
+                continue
+            if linked == "1" and key == bound:
+                # An old helper may own both a stray job and a redundant
+                # source link. Drop only the redundant link, never its job.
+                guard = Recovery(sid, wid, origin, True).guard()
+                await tmux(
+                    "if-shell", "-Ft", sid + ":" + wid, guard, f"unlink-window -t '{sid}:{wid}'"
+                )
+                continue
+            if linked != "0":
+                continue
+            generation = origin
+        elif internal.startswith("archive-"):
+            generation = internal.removeprefix("archive-")
+            if name != "rx-closed-" + generation[:10] or not valid_key(key):
+                continue
+        else:
+            continue
+        if valid_key(generation) and generation in generations:
+            result[wid] = Recovery(sid, wid, generation, internal == "view")
+    return result
+
+
+async def route_recovery(src, entry):
+    """Old redirects must not point at a dead source session."""
+    redirect = desktop_redirect(src.session)
+    await tmux(
+        "if-shell",
+        "-Ft",
+        entry.sid + ":" + entry.wid,
+        entry.guard(),
+        f"set-option -t '{entry.sid}' destroy-unattached off ; "
+        f"set-hook -t '{entry.sid}' client-attached {{ {redirect} }} ; "
+        f"set-hook -t '{entry.sid}' client-session-changed {{ {redirect} }}",
+    )
+
+
+async def restore_window(src, wid, generations):
     if not re.fullmatch(r"@\d+", wid):
         raise ValueError("Use a window ID such as @4")
-    archive_name = "rx-closed-" + src.generation[:10]
-    marker = await tmux("show-options", "-qv", "-t", archive_name, "@trb_internal")
-    if marker != "archive-" + src.generation:
-        raise Unavailable("Wrong recovery session")
-    archived = await tmux("list-windows", "-t", archive_name, "-F", "#{window_id}")
-    if wid not in archived.splitlines():
-        raise Unavailable("The requested window is not in the recovery session")
-    await tmux("move-window", "-d", "-s", archive_name + ":" + wid, "-t", src.session + ":")
+    record = (await recoverable(generations)).get(wid)
+    if not record:
+        raise Unavailable("The requested window is not in a verified recovery session")
+    target = record.sid + ":" + wid
+    # Revalidate both sides in the same tmux command queue. Never replace
+    # a destination window, even if the snapshot raced another client.
+    await tmux(
+        "if-shell",
+        "-Ft",
+        target,
+        record.guard(),
+        f"if-shell -Ft '{src.session}' '#{{==:#{{@trb_generation}},{src.generation}}}' "
+        f"'move-window -d -s {target} -t {src.session}:'",
+    )
+    if wid not in {window.wid for window in (await windows(src)).values()}:
+        raise Unavailable("Recovery window or source changed")
 
 
-async def rex_window(sid, key, operation):
-    # The temporary label doubles as the receipt if we exit after the RPC
-    # commits but before persisting the response. It is replaced on adoption.
+async def rex_window(sid, window, operation):
+    # Only the block needs the temporary crash receipt. A user can split or
+    # rename the tab before we get a chance to relabel its first block.
     label = "trb-" + operation
     layout = {
         "block": {
@@ -252,7 +389,7 @@ async def rex_window(sid, key, operation):
             "label": label,
             "options": {
                 "shell": "none",
-                "command": [executable(), "relay", key],
+                "command": [executable(), "relay", window.key],
                 "exit": {"on_completion": True, "quick_exit_threshold_ms": 0},
             },
         }
@@ -260,12 +397,42 @@ async def rex_window(sid, key, operation):
     result = await api(
         "session.new_window",
         session_id=sid,
-        window_label=label,
+        window_label=window.label,
         idempotency_key=operation,
         focus=False,
         layout=layout,
     )
     return result["block_ids"][0]
+
+
+async def block_sessions(blocks):
+    """Resolve exact IDs, including transferred blocks, without listing other sessions.
+
+    A missing result may still be undoable. Unknown responses are never
+    equivalent to a definite not_found.
+    """
+    if not blocks:
+        return {}
+    result = await api("target.resolve", kinds=["session"], queries=sorted(blocks))
+    owners = {}
+    for item in result.get("results") or []:
+        block = item.get("query")
+        target = item.get("target") or {}
+        if block not in blocks or block in owners:
+            raise Unavailable("Unexpected Rex block identity")
+        if item.get("status") == "not_found":
+            owners[block] = None
+        elif (
+            item.get("status") == "resolved"
+            and target.get("kind") == "session"
+            and target.get("session_id")
+        ):
+            owners[block] = target["session_id"]
+        else:
+            raise Unavailable("Ambiguous Rex block owner")
+    if owners.keys() != set(blocks):
+        raise Unavailable("Incomplete Rex ownership lookup")
+    return owners
 
 
 async def snapshot(sid):

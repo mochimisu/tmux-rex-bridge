@@ -13,7 +13,16 @@ import shutil
 import signal
 import time
 
-from .backends import Unavailable, tmux
+from . import helpers
+from .backends import (
+    PLACEHOLDER,
+    Unavailable,
+    block_sessions,
+    desktop_redirect,
+    finish_placeholder,
+    tmux,
+    valid_key,
+)
 from .common import encode, socket_path, state_dir, tmux_command, tmux_env, token
 
 
@@ -41,19 +50,26 @@ class View:
         self.sizing = False
         self.ready = False
         self.control_name = None
+        self.sid = None
 
     async def start(self):
         src, wid = self.target["source"], self.target["wid"]
         if not re.fullmatch(r"\$\d+", src) or not re.fullmatch(r"@\d+", wid):
             raise ValueError("Bad tmux target")
+        if not valid_key(self.target["generation"]) or not valid_key(self.target["key"]):
+            raise ValueError("Bad tmux identity")
         # tmux ignores an ignore-size client only while an unflagged client
         # exists. This control client is unflagged but never supplies a size.
         # It lives with the view so a daemon upgrade cannot drop this guard.
+        redirect = desktop_redirect(src, self.tty)
         self.control = await asyncio.create_subprocess_exec(
             *tmux_command(
                 "-N",
                 "-C",
                 "new-session",
+                "-P",
+                "-F",
+                "placeholder:" + PLACEHOLDER,
                 "-E",
                 "-f",
                 "no-output",
@@ -66,6 +82,12 @@ class View:
                 "-t",
                 self.name,
                 "destroy-unattached",
+                "off",
+                ";",
+                "set-option",
+                "-t",
+                self.name,
+                "detach-on-destroy",
                 "on",
                 ";",
                 "set-option",
@@ -80,62 +102,87 @@ class View:
                 "status",
                 "off",
                 ";",
+                "set-hook",
+                "-t",
+                self.name,
+                "client-attached",
+                redirect,
+                ";",
+                "set-hook",
+                "-t",
+                self.name,
+                "client-session-changed",
+                redirect,
+                ";",
                 "display-message",
                 "-p",
-                "ready:#{client_name}:#{window_index}",
+                "ready:#{client_name}:#{session_id}",
             ),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             env=tmux_env(),
         )
+        receipt = ""
         async with asyncio.timeout(8):
             while line := await self.control.stdout.readline():
-                match = re.fullmatch(rb"ready:(client-\d+):(\d+)", line.strip())
+                if line.startswith(b"placeholder:"):
+                    receipt = line.strip().split(b":", 1)[1].decode("ascii")
+                match = re.fullmatch(rb"ready:(client-\d+):(\$\d+)", line.strip())
                 if match:
                     self.control_name = match[1].decode()
-                    slot = match[2].decode()
+                    self.sid = match[2].decode()
                     break
             else:
                 raise Unavailable("Could not start the tmux control client")
         check = await tmux(
-            "display-message", "-p", "-t", src + ":" + wid, "#{@trb_generation}:#{@trb_key}"
+            "display-message",
+            "-p",
+            "-t",
+            src + ":" + wid,
+            "#{@trb_generation}:#{@trb_key}\t#{prefix}\t#{prefix2}",
         )
-        if check != self.target["generation"] + ":" + self.target["key"]:
+        identity, *prefixes = check.split("\t")
+        if identity != self.target["generation"] + ":" + self.target["key"]:
             raise Unavailable("Window identity changed")
-        # An untargeted 'tmux attach' can choose the most recent helper.
-        # Redirect other terminals to the real session, preserving its status.
-        control = self.control_name
-        setup = [
-            "set-hook",
-            "-t",
-            self.name,
-            "client-attached",
-            (
-                f"if-shell -F '#{{!=:#{{client_tty}},{self.tty}}}' "
-                f"'switch-client -E -t {src}' 'display-message -c {control} trb-ready'"
-            ),
-            ";",
-            "set-hook",
-            "-t",
-            self.name,
-            "after-new-window",
-            f"move-window -d -t '{src}:'",
-        ]
-        for event in ("client-focus-in", "client-focus-out", "client-active"):
-            setup += [
-                ";",
-                "set-hook",
-                "-t",
-                self.name,
-                event,
-                f"display-message -c {control} trb-{event}",
-            ]
         await tmux(
-            *setup, ";", "link-window", "-k", "-s", src + ":" + wid, "-t", self.name + ":" + slot
+            "link-window",
+            "-s",
+            src + ":" + wid,
+            "-t",
+            self.sid + ":",
+            ";",
+            *finish_placeholder(receipt),
+            ";",
+            *helpers.setup(self.target, self.sid, self.control_name, self.tty, prefixes),
+        )
+        self.control.stdin.write(
+            b"refresh-client -B 'trb-bound::#{session_id}/#{window_id}/#{@trb_key}'\n"
         )
         self.terminal = await asyncio.create_subprocess_exec(
-            *tmux_command("attach-session", "-E", "-f", "ignore-size", "-t", "=" + self.name),
+            *tmux_command("-N", "attach-session", "-E", "-f", "ignore-size", "-t", "=" + self.name),
             env=tmux_env(),
+        )
+
+    async def bound(self):
+        # Recheck the actual TTY, not the control client's current target.
+        fmt = "#{client_tty} #{session_id} #{window_id} #{@trb_key}"
+        expected = f"{self.tty} {self.sid} {self.target['wid']} {self.target['key']}"
+        return expected in (await tmux("list-clients", "-F", fmt)).splitlines()
+
+    def changed(self, line):
+        parts = line.split()
+        if line.startswith(b"%client-session-changed "):
+            return (
+                len(parts) > 2 and parts[1] == self.tty.encode() and parts[2] != self.sid.encode()
+            )
+        if line.startswith(b"%session-window-changed "):
+            return (
+                len(parts) > 2
+                and parts[1] == self.sid.encode()
+                and parts[2] != self.target["wid"].encode()
+            )
+        return line.startswith(
+            (b"%window-close ", b"%window-add ", b"%subscription-changed trb-bound ")
         )
 
     async def report_focus(self, enabled):
@@ -161,8 +208,7 @@ class View:
         # latest sizing immediately, including release back to a desktop.
         client = self.tty if enabled else self.control_name
         msg = (
-            f"refresh-client -t {self.tty} -f {flag} ; "
-            f"switch-client -E -c {client} -t ={self.name}\n"
+            f"refresh-client -t {self.tty} -f {flag} ; switch-client -E -c {client} -t {self.sid}\n"
         )
         self.control.stdin.write(msg.encode())
         self.sizing = enabled
@@ -174,6 +220,18 @@ class View:
         if self.control is not None and self.control.stdin:
             self.control.stdin.close()
         await stop(self.control)
+
+
+def same_binding(target, response):
+    if (
+        target.get("tmux_socket")
+        and response.get("tmux_socket")
+        and target["tmux_socket"] != response["tmux_socket"]
+    ):
+        return False
+    return response.get("action") == "bind" and all(
+        response.get(field) == target[field] for field in ("source", "wid", "generation", "key")
+    )
 
 
 async def register(message):
@@ -190,6 +248,22 @@ async def register(message):
         raise
 
 
+async def rejoin(hello):
+    """Retry the handshake without pausing terminal identity monitoring."""
+    delay = 0.25
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            response, reader, writer = await register(hello)
+        except (TimeoutError, OSError):
+            pass
+        else:
+            if response.get("action") != "retry":
+                return response, reader, writer
+            writer.close()
+        delay = min(5, delay * 2)
+
+
 async def serve_view(view, hello, reader, writer):
     """Keep the terminal alive across daemon restarts. Never rebind a live TTY."""
     reader_task = asyncio.create_task(reader.readline())
@@ -197,7 +271,6 @@ async def serve_view(view, hello, reader, writer):
     child = asyncio.create_task(view.terminal.wait())
     desired = False
     reconnect = None
-    delay = 0.25
     try:
         while True:
             watched = [task for task in (child, control_task, reader_task, reconnect) if task]
@@ -209,9 +282,13 @@ async def serve_view(view, hello, reader, writer):
                 if not line:
                     return
                 control_task = asyncio.create_task(view.control.stdout.readline())
+                if view.ready and view.changed(line) and not await view.bound():
+                    return
                 if line.startswith(b"%message trb-"):
                     event = line.split(b"trb-", 1)[1].strip().decode("ascii")
                     if event == "ready":
+                        if not await view.bound():
+                            return
                         view.ready = True
                         await view.report_focus(True)
                         view.size(desired)
@@ -233,7 +310,7 @@ async def serve_view(view, hello, reader, writer):
                     writer = reader_task = None
                     desired = False
                     view.size(False)
-                    reconnect = asyncio.create_task(asyncio.sleep(delay))
+                    reconnect = asyncio.create_task(rejoin(hello))
                 else:
                     command = json.loads(line)
                     if command.get("action") == "release":
@@ -242,63 +319,74 @@ async def serve_view(view, hello, reader, writer):
                     view.size(desired)
                     reader_task = asyncio.create_task(reader.readline())
             if reconnect in done:
-                try:
-                    response, reader, writer = await register(hello)
-                except (TimeoutError, OSError):
-                    delay = min(5, delay * 2)
-                    reconnect = asyncio.create_task(asyncio.sleep(delay))
-                    continue
-                if response.get("action") == "retry":
-                    writer.close()
-                    writer = None
-                    delay = min(5, delay * 2)
-                    reconnect = asyncio.create_task(asyncio.sleep(delay))
-                    continue
-                if response != view.target:
+                response, reader, writer = reconnect.result()
+                reconnect = None
+                if not same_binding(view.target, response) or not await view.bound():
                     writer.close()
                     return
                 if view.ready:
                     writer.write(encode({"event": "ready"}))
-                delay = 0.25
-                reconnect = None
                 reader_task = asyncio.create_task(reader.readline())
     finally:
-        for task in (child, control_task, reader_task, reconnect):
+        for task in (child, control_task, reader_task):
             if task:
                 task.cancel()
+        if reconnect:
+            reconnect.cancel()
+            with contextlib.suppress(asyncio.CancelledError, OSError, ValueError):
+                _, _, unused = await reconnect
+                unused.close()
         if writer:
             writer.close()
+
+
+async def managed_startup(block):
+    """A new interactive tab can race the controller's service restart."""
+    try:
+        state = json.loads((state_dir() / "registry.json").read_bytes())
+        if block in state.get("preserved", []):
+            return False
+        if any(link.get("block") == block for link in state["links"].values()):
+            return True
+        if state.get("session"):
+            owners = await asyncio.wait_for(block_sessions({block}), 2)
+            return owners[block] == state["session"]
+    except (OSError, ValueError, KeyError, TypeError, TimeoutError, Unavailable):
+        pass
+    return False
 
 
 async def relay(key=None):
     block = os.environ.get("REX_BLOCK", "")
     if not re.fullmatch(r"block:[0-9a-f-]+", block) or not os.isatty(0):
         return 75
-    hello = {"action": "join", "block": block, "key": key, "cwd": os.getcwd()}
+    hello = {"action": "join", "block": block, "key": key, "cwd": os.getcwd(), "protocol": 2}
     # A restored Rex shell can start before the service. Only known blocks
     # should wait for it. Foreign interactive shells must remain usable.
+    started = time.monotonic()
     known = bool(key)
-    with contextlib.suppress(OSError, ValueError):
-        known |= block.encode() in (state_dir() / "registry.json").read_bytes()
-    deadline = time.monotonic() + (30 if known else 1)
     while True:
         try:
             target, reader, writer = await register(hello)
         except (TimeoutError, OSError):
-            if time.monotonic() >= deadline:
+            pass
+        else:
+            if target.get("action") != "retry":
+                break
+            writer.close()
+        if not known and time.monotonic() - started >= 1:
+            known = await managed_startup(block)
+            if not known:
                 return 75
-            await asyncio.sleep(0.2)
-            continue
-        if target.get("action") != "retry":
-            break
-        writer.close()
-        if time.monotonic() >= deadline:
+        if time.monotonic() - started >= 30:
             return 75
         await asyncio.sleep(0.3)
     if target.get("action") != "bind":
         writer.close()
         return 0 if target.get("action") == "release" else 75
     hello["key"] = target["key"]
+    if target.get("tmux_socket"):
+        os.environ["TRB_TMUX_SOCKET"] = target["tmux_socket"]
     view = View(target)
     # Rex can terminate the terminal while a helper is being constructed.
     # Close the control pipe and reap both clients even on a hangup.

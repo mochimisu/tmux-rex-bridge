@@ -8,7 +8,7 @@
   rexPackage,
 }:
 runCommand "tmux-rex-bridge-tests" {
-  nativeBuildInputs = [python3 tmux zsh bash bridge rexPackage];
+  nativeBuildInputs = [(python3.withPackages (ps: [ps.websockets])) tmux zsh bash bridge rexPackage];
 } ''
   cp -r ${../.} source
   cd source

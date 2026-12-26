@@ -11,7 +11,9 @@ import time
 from pathlib import Path
 
 from . import backends as backend
+from . import helpers
 from .backends import Unavailable, api
+from .bindings import Action, Failure, Snapshot, plan
 from .common import (
     Registry,
     encode,
@@ -23,12 +25,13 @@ from .common import (
     token,
 )
 from .relay import stop
-from .visibility import Visibility
+from .visibility import SizeMonitor
 
 LOG = logging.getLogger("tmux-rex-bridge")
 BLOCK = re.compile(r"block:[a-f0-9-]+")
 RECHECK = 45
 JOIN_GRACE = 30
+UNDO_GRACE = 65
 
 
 class Controller:
@@ -37,12 +40,21 @@ class Controller:
         self.registry = Registry()
         self.state = self.registry.data
         self.links = self.state["links"]
+        # Events record intent separately. Only the planner changes bindings.
+        self.closes = self.state.setdefault("closes", {})
+        for link in self.links.values():
+            if link.pop("closing", None) and link.get("block"):
+                self.closes[link["block"]] = link.pop("closing_instance", None)
         self.lock = asyncio.Lock()
         self.dirty = asyncio.Event()
         self.dirty.set()
         self.viewers = {}
         self.attached = set()
-        self.visibility = Visibility()
+        self.legacy = {}
+        self.upgrade_errors = {}
+        self.recovery = {}
+        self.recovery_error = None
+        self.sizes = SizeMonitor(self.apply_sizes, self.again)
         self.layout = {}
         self.src = None
         self.sid = None
@@ -50,36 +62,68 @@ class Controller:
         self.ready = False
         self.last_error = None
         self.missing = {}
+        self.hidden_since = None
+        self.unmatched = set()
+        self.failures = {}
         self.unbound = {}
         self.exited = set()
         self.clients = set()
         self.streams = set()
-        self.refresh_sizes = True
 
     def status(self):
+        known = {link.get("block") for link in self.links.values()}
+        unmatched = self.unmatched - known
         return {
             "ready": self.ready,
+            "healthy": self.ready
+            and {"tmux", "rex"} <= self.streams
+            and not self.recovery_error
+            and not self.last_error
+            and not self.failures
+            and not unmatched
+            and not self.sizes.failures
+            and not self.sizes.error
+            and all(
+                link.get("block") in self.attached or link.get("parked")
+                for link in self.links.values()
+            ),
+            "waiting_for_undo": self.hidden_since is not None,
+            "recoverable": [
+                {"window": r.wid, "session": r.sid, "orphan": r.orphan}
+                for r in self.recovery.values()
+            ],
+            "recovery_error": self.recovery_error,
             "error": self.last_error,
+            "visibility_error": self.sizes.error,
             "streams": sorted(self.streams),
             "tmux_session": self.src.name if self.src else None,
             "rex_session": self.sid,
-            "independent_shells": self.state.get("preserved", []),
-            "apps": len(self.visibility.apps),
+            "independent_shells": sorted(set(self.state.get("preserved", [])) | unmatched),
+            "apps": len(self.sizes.visibility.apps),
             "links": [
                 {
                     "key": key,
                     "window": link.get("wid"),
                     "block": link.get("block"),
                     "connected": link.get("block") in self.attached,
+                    "legacy_relay": link.get("block") in self.legacy
+                    or link.get("block") in self.upgrade_errors,
+                    "upgrade_error": self.upgrade_errors.get(link.get("block")),
                     "sizing": self.viewers.get(link.get("block"), (None, False))[1],
-                    "pending_close": bool(link.get("closing")),
+                    "pending_close": bool(link.get("parked") or link.get("block") in self.closes),
+                    "parked": bool(link.get("parked")),
+                    "transferred_to": link.get("moved"),
+                    "error": self.failures[key].message if key in self.failures else None,
+                    "size_error": self.sizes.failures[link["block"]].message
+                    if link.get("block") in self.sizes.failures
+                    else None,
                 }
                 for key, link in self.links.items()
             ],
         }
 
     def apply_sizes(self):
-        allowed = self.visibility.targets(self.layout) if "rex" in self.streams else set()
+        allowed = self.sizes.visibility.targets(self.layout) if "rex" in self.streams else set()
         for block, (writer, old) in list(self.viewers.items()):
             current = block in allowed
             if current != old and not writer.is_closing():
@@ -87,6 +131,10 @@ class Controller:
                 self.viewers[block] = (writer, current)
 
     def release(self, block):
+        self.legacy.pop(block, None)
+        self.upgrade_errors.pop(block, None)
+        self.sizes.forget(block)
+        self.closes.pop(block, None)
         self.unbound.pop(block, None)
         self.attached.discard(block)
         item = self.viewers.pop(block, None)
@@ -95,7 +143,9 @@ class Controller:
             item[0].close()
 
     async def ensure_source(self):
-        src = await backend.source(self.config, self.state.get("generation"))
+        src = await backend.source(
+            self.config, self.state.get("generation"), self.state.get("source_name")
+        )
         if src != self.src or self.tmux_task is None or self.tmux_task.done():
             if self.tmux_task:
                 self.tmux_task.cancel()
@@ -106,14 +156,40 @@ class Controller:
         if src.generation != self.state.get("generation"):
             # Numeric tmux IDs restart at zero. Never bind a stale relay to
             # the same number in a different server.
+            old = self.state.get("generation")
+            if old:
+                self.state.setdefault("previous_generations", []).append(old)
+                self.again(1)
             self.state["generation"] = src.generation
+            self.recovery.clear()
             self.forget(list(self.links))
-            self.registry.save()
+        # A rename still matters when Rex is down. Don't leave a stale name
+        # on disk for a later watcher to adopt after this session disappears.
+        self.state["source_name"] = src.name
+        self.registry.save_if_changed()
         return src
+
+    def generations(self):
+        return {self.src.generation, *self.state.get("previous_generations", [])}
+
+    async def update_recovery(self):
+        try:
+            entries = await backend.recoverable(self.generations())
+            routed = {r.sid for r in self.recovery.values()}
+            for entry in entries.values():
+                if entry.sid not in routed:
+                    await backend.route_recovery(self.src, entry)
+                    routed.add(entry.sid)
+            self.recovery = entries
+            self.recovery_error = None
+        except Unavailable as exc:
+            self.recovery_error = str(exc)
+            self.again(5)
 
     def forget(self, keys):
         retired = self.state.setdefault("retired", [])
         for key in keys:
+            self.failures.pop(key, None)
             link = self.links.pop(key)
             block = link.get("block")
             if block:
@@ -131,7 +207,29 @@ class Controller:
         sessions = (await api("session.list")).get("sessions") or []
         names = {s["session_id"]: s["label"] for s in sessions}
         sid = self.state.get("session")
+        same_instance = info["instance_id"] == self.state.get("instance")
+        if sid and sid not in names and same_instance:
+            # session.destroy(undoable=true) hides the session and leaves PTYs
+            # running. On a watcher restart they may not have reconnected yet.
+            live = await backend.live_views()
+            if any(
+                not link.get("moved")
+                and not link.get("parked")
+                and (key in live or link.get("block") in self.viewers)
+                for key, link in self.links.items()
+            ):
+                now = time.monotonic()
+                self.hidden_since = self.hidden_since or now
+                if now - self.hidden_since < UNDO_GRACE:
+                    self.sizes.reset()
+                    self.apply_sizes()
+                    self.again(1)
+                    return None
+        self.hidden_since = None
         if not sid or sid not in names:
+            owners = await backend.block_sessions(
+                {link["block"] for link in self.links.values() if link.get("block")}
+            )
             # The staging name and idempotency key survive a crash between
             # creating the session and recording the returned session ID.
             if not self.state.get("creating"):
@@ -151,35 +249,48 @@ class Controller:
             self.state.pop("preserved", None)
             self.state.pop("creating")
             for link in self.links.values():
+                owner = owners.get(link.get("block"))
+                if owner and owner != sid:
+                    link["moved"] = owner
+                    continue
+                if same_instance and link.get("moved"):
+                    # Another session can have its own pending undo.
+                    continue
                 self.release(link.get("block"))
                 link.pop("block", None)
-                link.pop("closing", None)
-                link.pop("closing_instance", None)
+                link.pop("moved", None)
+                link.pop("parked", None)
                 link.pop("opening", None)
             self.registry.save()
         if self.state.get("rename"):
             await api("session.set_label", session_id=sid, label=self.state["rename"])
             self.state.pop("rename")
             self.registry.save()
-        if self.state.get("instance") != info["instance_id"]:
-            self.visibility = Visibility()
-            self.refresh_sizes = True
-            self.state["instance"] = info["instance_id"]
-            self.registry.save()
         self.sid = sid
+        return info["instance_id"]
 
-    async def update_visibility(self, blocks):
-        clients = await api("session.list_clients", session_id=self.sid)
-        previous = self.visibility.apps
-        self.visibility.update_apps(clients.get("clients") or [])
-        if self.visibility.apps and (self.refresh_sizes or self.visibility.apps - previous):
-            for link in self.links.values():
-                block = link.get("block")
-                if block and block in blocks and blocks[block].get("placement") == "placed":
-                    info = await backend.block_info(block, "size")
-                    self.visibility.requested(block, info.get("desired") or [])
-        self.refresh_sizes = False
-        self.apply_sizes()
+    def observe_blocks(self, instance, blocks):
+        self.unmatched = {
+            b
+            for b, entry in blocks.items()
+            if entry.get("flavor") == "com.superlogical.terminal.shell"
+            and entry.get("host_id") == self.state.get("host")
+        }
+        preserved = set(self.state.get("preserved", [])) & blocks.keys()
+        if self.state.get("instance") != instance:
+            # Rex restores command tabs as login shells. A previous watcher
+            # might never have seen these tabs. Preserve unknown IDs from the
+            # first complete snapshot of the new instance, even after downtime.
+            if self.state.get("instance"):
+                known = {link.get("block") for link in self.links.values()}
+                known.update(self.state.get("retired", []))
+                opening = {"trb-" + v["opening"] for v in self.links.values() if v.get("opening")}
+                preserved.update(
+                    b for b in self.unmatched - known if blocks[b].get("label") not in opening
+                )
+            self.state["instance"] = instance
+        self.state["preserved"] = sorted(preserved)
+        self.registry.save_if_changed()
 
     async def check_unbound(self, link, entry):
         """An unhooked login shell can take a restored terminal's place."""
@@ -200,7 +311,7 @@ class Controller:
         # Never send input, replace the process or close a user's shell.
         # Only a previously mapped block can enter this path. A newly
         # created direct relay is a Python process and cannot loop here.
-        if not link.get("closing"):
+        if block not in self.closes and not link.get("parked"):
             self.state.setdefault("preserved", []).append(block)
             self.unbound.pop(block, None)
             link.pop("block")
@@ -209,79 +320,144 @@ class Controller:
                 "Restored login shell did not join. Preserving it and reopening its mirror."
             )
 
+    def fail(self, key, error):
+        old = self.failures.get(key)
+        failure = Failure.retry(error, time.monotonic(), old)
+        self.failures[key] = failure
+        if not old or old.message != failure.message:
+            LOG.warning("Window %s: %s", self.links[key].get("wid"), error)
+        self.again(failure.delay)
+
     async def reconcile(self):
-        src = await self.ensure_source()
-        await self.ensure_rex()
-        windows = await backend.windows(src)
-        self.layout, blocks = await backend.snapshot(self.sid)
-        if "preserved" in self.state:
-            self.state["preserved"] = [b for b in self.state["preserved"] if b in blocks]
-        await self.update_visibility(blocks)
-        # Do not infer a user deletion from absence. A confirmed close is
-        # recorded by the event reader and rechecked against a later snapshot.
-        for key, link in list(self.links.items()):
-            block = link.get("block")
-            if link.get("from_shell") and "wid" not in link and block in blocks:
-                # A join persisted its intent before starting tmux. The
-                # command might have run even if the caller lost its reply.
-                if key not in windows and not link.get("closing"):
-                    windows[key] = await backend.create_window(src, key, str(Path.home()))
-                if key in windows:
-                    link["wid"] = windows[key].wid
-                    self.registry.save()
+        async with self.lock:
+            src = await self.ensure_source()
+            instance = await self.ensure_rex()
+            if not instance:
+                return False
+            if instance != self.state.get("instance"):
+                # Discard stale signals before the snapshot. A close received
+                # while the read is in flight belongs to the new instance.
+                self.closes.clear()
+                self.exited.clear()
+                self.sizes.reset()
+            windows = await backend.windows(src)
+            pending = self.closes.copy()
+            self.layout, blocks = await backend.snapshot(self.sid)
+            self.observe_blocks(instance, blocks)
+            # A crash can occur between a transfer's close and creation.
+            # Only a snapshot taken after this specific observation can
+            # contradict it. An event during the read has a different token.
+            for block, receipt in pending.items():
+                if block in blocks and block in self.closes and self.closes[block] == receipt:
+                    del self.closes[block]
+            for key, window in windows.items():
+                self.links.setdefault(key, {"wid": window.wid})
+            now = time.monotonic()
+            candidates = {
+                k: link.copy()
+                for k, link in self.links.items()
+                if k not in self.failures or now >= self.failures[k].retry_at
+            }
+            missing = {
+                link["block"]
+                for link in candidates.values()
+                if link.get("block") and link["block"] not in blocks and not link.get("parked")
+            }
+            try:
+                owners = await backend.block_sessions(missing)
+                live = await backend.live_views() if missing else set()
+            except Unavailable as exc:
+                # Ownership uncertainty must never authorize an archive.
+                owners = {}
+                live = set()
+                for key, link in list(candidates.items()):
+                    if link.get("block") in missing:
+                        self.fail(key, exc)
+                        del candidates[key]
+            self.ready = True
+
+        snapshot = Snapshot.capture(windows, blocks, owners, live, self.layout)
+        # Give queued joins a turn between windows. Never apply a stale snapshot
+        # to a link that a join has finished or restored in the meantime.
+        for key, before in candidates.items():
+            async with self.lock:
+                if self.links.get(key) != before:
+                    self.dirty.set()
+                    continue
+                try:
+                    await self.reconcile_link(key, snapshot)
+                except Unavailable as exc:
+                    self.fail(key, exc)
+                else:
+                    self.failures.pop(key, None)
+        self.registry.save_if_changed()
+        # Size reports are optional telemetry. They cannot block a relay's
+        # admission or make another window unhealthy.
+        await self.sizes.update(self.sid, self.links, blocks)
+        return True
+
+    async def reconcile_link(self, key, snapshot):
+        windows, blocks = snapshot.windows, snapshot.blocks
+        link = self.links[key]
+        block = link.get("block")
+        now = time.monotonic()
+        owner = snapshot.owners.get(block)
+        if block and block not in blocks and owner is None:
+            self.missing.setdefault(block, now)
+        else:
+            self.missing.pop(block, None)
+        action = plan(
+            link,
+            window=key in windows,
+            present=block in blocks,
+            owner=owner,
+            session=self.sid,
+            closed=block in self.closes,
+            live=block in self.viewers or key in snapshot.live,
+            recent=now - self.missing.get(block, now) < 2,
+            last=len(windows) == 1,
+        )
+        if action is Action.FINISH_JOIN:
+            # A persisted join may have started tmux before losing the reply.
             if key not in windows:
-                self.forget([key])
-                self.registry.save()
-                continue
-            if link.get("closing"):
-                if block in blocks:
-                    # A prior server instance can have closed a block and
-                    # restored it from disk. Do not replay the old close.
-                    if link.get("closing_instance") != self.state.get("instance"):
-                        link.pop("closing")
-                        link.pop("closing_instance", None)
-                        self.registry.save()
-                    else:
-                        self.again()
-                    continue
-                if len(windows) == 1:
-                    # Leave the last workload recoverable even if the user
-                    # closes the entire Rex window. Restore reconnects it.
-                    continue
-                await backend.archive(src, windows.pop(key))
-                self.forget([key])
-                self.registry.save()
-                continue
-            if block and block not in blocks:
-                # Wait for a possible close event. A detached undoable pane
-                # is still in list_blocks and never enters this path.
-                since = self.missing.setdefault(block, time.monotonic())
-                if time.monotonic() - since < 2 or block in self.viewers:
-                    self.again(2)
-                    continue
+                windows[key] = await backend.create_window(self.src, key, str(Path.home()))
+            link["wid"] = windows[key].wid
+            self.registry.save()
+            action = Action.CHECK
+        if action is Action.ARCHIVE:
+            await backend.archive(self.src, windows[key])
+            windows.pop(key)
+            action = Action.FORGET
+        if action is Action.FORGET:
+            self.forget([key])
+            self.registry.save()
+        elif action is Action.PARK:
+            # Adding a later window is not a second request to close this job.
+            link["parked"] = True
+            self.closes.pop(block, None)
+        elif action is Action.TRANSFER:
+            self.closes.pop(block, None)
+            link["moved"] = owner
+        elif action is Action.WAIT:
+            self.again(2)
+        elif action is Action.CHECK:
+            link.pop("moved", None)
+            link.pop("parked", None)
+            await self.check_unbound(link, blocks[block])
+            if link.get("block"):
+                await self.relabel(
+                    windows[key], link, blocks[block], snapshot.titles, snapshot.counts
+                )
+            else:
+                self.dirty.set()
+        elif action in (Action.REOPEN, Action.OPEN):
+            if action is Action.REOPEN:
+                self.release(block)
                 self.missing.pop(block, None)
-                self.unbound.pop(block, None)
                 self.exited.discard(block)
                 link.pop("block")
-                self.registry.save()
-            elif block:
-                self.missing.pop(block, None)
-                await self.check_unbound(link, blocks[block])
-        tabs = {w["window_id"]: w.get("label") for w in self.layout.get("windows") or []}
-        counts = {}
-        for entry in blocks.values():
-            tab = entry.get("window_id")
-            counts[tab] = counts.get(tab, 0) + 1
-        for key, window in windows.items():
-            link = self.links.setdefault(key, {"wid": window.wid})
-            if link.get("closing"):
-                continue
-            block = link.get("block")
-            if not block:
-                await self.add_rex(window, link, blocks)
-            elif block in blocks:
-                await self.relabel(window, link, blocks[block], tabs, counts)
-        self.registry.save_if_changed()
+                link.pop("moved", None)
+            await self.add_rex(windows[key], link, blocks)
 
     async def add_rex(self, window, link, blocks):
         if "opening" not in link:
@@ -289,8 +465,8 @@ class Controller:
             self.registry.save()
         op = link["opening"]
         found = next((b for b, item in blocks.items() if item.get("label") == "trb-" + op), None)
-        block = found or await backend.rex_window(self.sid, window.key, op)
-        link.update(block=block, wid=window.wid, title="trb-" + op)
+        block = found or await backend.rex_window(self.sid, window, op)
+        link.update(block=block, wid=window.wid, title=window.label)
         link.pop("opening")
         self.registry.save()
         self.again(0.1)
@@ -325,12 +501,27 @@ class Controller:
             return {"action": "skip"}
         if block in self.viewers:
             return {"action": "retry" if key and request.get("key") else "skip"}
-        # Only an interactive shell inside our managed Rex session is eligible.
+        # Only new interactive shells in the managed session can create a
+        # window. A known block can move and reconnect by its exact identity.
         result = await api("session.list_blocks", session_id=self.sid)
         entry = next((b for b in result.get("blocks") or [] if b["block_id"] == block), None)
+        if not entry and key is not None:
+            owner = (await backend.block_sessions({block}))[block]
+            if owner is None or owner == self.sid:
+                return {"action": "retry"}
+            moved = await api("session.list_blocks", session_id=owner)
+            entry = next((b for b in moved.get("blocks") or [] if b["block_id"] == block), None)
+            if entry:
+                self.links[key]["moved"] = owner
+                self.closes.pop(block, None)
         if not entry or entry.get("host_id") != self.state["host"]:
             return {"action": "skip"}
         if key is None:
+            # A shell can beat the event stream when Rex comes back online.
+            # Classify restored IDs before accepting new interactive shells.
+            if (await api("server.status"))["instance_id"] != self.state["instance"]:
+                self.dirty.set()
+                return {"action": "retry"}
             key = token()
             self.links[key] = {"block": block, "from_shell": True}
             self.registry.save()
@@ -339,7 +530,7 @@ class Controller:
             window = (await backend.windows(self.src, tag=False)).get(key)
         link = self.links[key]
         if window is None:
-            if "wid" in link or not link.get("from_shell") or link.get("closing"):
+            if "wid" in link or not link.get("from_shell") or block in self.closes:
                 return {"action": "release"}
             cwd = request.get("cwd")
             if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
@@ -349,13 +540,17 @@ class Controller:
             link["wid"] = window.wid
             self.registry.save()
         self.dirty.set()
-        return {
+        response = {
             "action": "bind",
             "generation": self.src.generation,
             "source": self.src.session,
             "wid": window.wid,
             "key": key,
         }
+        # Legacy relays compare the entire response across watcher upgrades.
+        if request.get("protocol") == 2 and self.src.socket:
+            response["tmux_socket"] = self.src.socket
+        return response
 
     async def connection(self, reader, writer):
         self.clients.add(writer)
@@ -369,9 +564,10 @@ class Controller:
                 return
             async with self.lock:
                 if action == "restore":
+                    self.closes.clear()
+                    self.failures.clear()
                     for link in self.links.values():
-                        link.pop("closing", None)
-                        link.pop("closing_instance", None)
+                        link.pop("parked", None)
                     self.registry.save_if_changed()
                     self.dirty.set()
                     writer.write(encode({"action": "restore"}))
@@ -379,7 +575,7 @@ class Controller:
                 if action == "recover":
                     if not self.src or not self.ready:
                         raise Unavailable("Waiting for a source session")
-                    await backend.restore_window(self.src, request["window"])
+                    await backend.restore_window(self.src, request["window"], self.generations())
                     self.dirty.set()
                     writer.write(encode({"action": "recover"}))
                     return
@@ -397,10 +593,24 @@ class Controller:
                 if self.viewers.get(block, (None,))[0] is not writer:
                     break
                 if event == "ready":
+                    if request.get("protocol") != 2:
+                        try:
+                            binding = await helpers.upgrade(response)
+                        except Unavailable as exc:
+                            LOG.warning("Cannot verify existing view: %s", exc)
+                            self.upgrade_errors[block] = str(exc)
+                            continue
+                        if self.viewers.get(block, (None,))[0] is not writer:
+                            break
+                        if not binding:
+                            self.release(block)
+                            self.dirty.set()
+                            break
+                        self.legacy[block] = binding
                     self.attached.add(block)
                     self.unbound.pop(block, None)
                 else:
-                    self.visibility.report(block, event)
+                    self.sizes.visibility.report(block, event, self.layout)
                 self.apply_sizes()
         except (TimeoutError, ConnectionError, BrokenPipeError):
             pass
@@ -412,6 +622,8 @@ class Controller:
         finally:
             if block and self.viewers.get(block, (None,))[0] is writer:
                 self.viewers.pop(block)
+                self.legacy.pop(block, None)
+                self.upgrade_errors.pop(block, None)
                 self.attached.discard(block)
                 self.again()
             self.clients.discard(writer)
@@ -428,21 +640,35 @@ class Controller:
         if kind in ("client_joined", "client_changed", "client_left", "client_disconnected"):
             client = payload.get("client") or {}
             cid = client.get("client_id", payload.get("client_id"))
-            if cid in self.visibility.apps or client.get("info", {}).get("kind") == "app":
+            if cid in self.sizes.visibility.apps or client.get("info", {}).get("kind") == "app":
                 if (
                     kind in ("client_left", "client_disconnected")
                     or client.get("connection_state") == "lost"
                 ):
-                    self.visibility.disconnect(cid)
+                    self.sizes.visibility.disconnect(cid)
                     self.apply_sizes()
-                self.refresh_sizes = True
+                self.sizes.refresh = True
                 self.dirty.set()
             return
-        if kind != "session_event" or payload.get("session_id") != self.sid:
+        if kind != "session_event":
             return
         event = payload["event"]
         name, detail = event["type"], event.get("payload") or {}
         block = detail.get("block_id")
+        if name == "block_created" and block:
+            # A transfer emits a close in the old session and a creation
+            # elsewhere for the same block. An undo can similarly cancel it.
+            if block in self.closes:
+                del self.closes[block]
+                self.registry.save()
+                self.dirty.set()
+            self.exited.discard(block)
+        if payload.get("session_id") != self.sid:
+            if name in ("block_closed", "block_created") and any(
+                link.get("block") == block for link in self.links.values()
+            ):
+                self.dirty.set()
+            return
         if name == "block_event":
             if detail["name"] == "child_exited" and any(
                 link.get("block") == block for link in self.links.values()
@@ -450,19 +676,19 @@ class Controller:
                 self.exited.add(block)
             if detail["name"] == "size_changed":
                 size = detail.get("payload") or {}
-                self.visibility.resize(size.get("owner"), block)
+                self.sizes.visibility.resize(size.get("owner"), block)
                 self.apply_sizes()
             return
         if name == "block_closed":
             # Older Rex releases emit child_exited before an automatic close.
             reason = detail.get("reason")
-            if reason == "request" or (not reason and block not in self.exited):
-                for link in self.links.values():
-                    if block and link.get("block") == block:
-                        link["closing"] = True
-                        link["closing_instance"] = self.state.get("instance")
-                        self.registry.save()
-                        break
+            if (
+                (reason == "request" or (not reason and block not in self.exited))
+                and block
+                and any(link.get("block") == block for link in self.links.values())
+            ):
+                self.closes[block] = token()
+                self.registry.save()
             self.exited.discard(block)
             self.dirty.set()
         if name in (
@@ -474,8 +700,8 @@ class Controller:
             "active_window_changed",
         ):
             self.dirty.set()
-        if name == "block_owner_changed" and detail.get("owner") in self.visibility.apps:
-            self.visibility.resize(detail["owner"], block)
+        if name == "block_owner_changed" and detail.get("owner") in self.sizes.visibility.apps:
+            self.sizes.visibility.resize(detail["owner"], block)
             self.apply_sizes()
 
     async def rex_events(self):
@@ -489,7 +715,7 @@ class Controller:
                     stderr=subprocess.DEVNULL,
                     limit=8 * 1024 * 1024,
                 )
-                self.refresh_sizes = True
+                self.sizes.refresh = True
                 self.dirty.set()
                 while line := await proc.stdout.readline():
                     self.streams.add("rex")
@@ -498,7 +724,7 @@ class Controller:
                 LOG.warning("Reconnecting Rex event stream (%s)", type(exc).__name__)
             finally:
                 self.streams.discard("rex")
-                self.visibility = Visibility()
+                self.sizes.reset()
                 self.apply_sizes()
                 await stop(proc)
             await asyncio.sleep(2)
@@ -515,6 +741,17 @@ class Controller:
             )
             self.streams.add("tmux")
             while line := await proc.stdout.readline():
+                # 2.0 relays do not watch their own session-change events.
+                if self.legacy and line.startswith(b"%client-session-changed "):
+                    fields = line.split()
+                    for block, (tty, sid) in list(self.legacy.items()):
+                        if (
+                            len(fields) >= 3
+                            and fields[1] == tty.encode()
+                            and fields[2] != sid.encode()
+                        ):
+                            self.release(block)
+                            self.dirty.set()
                 if line.startswith(
                     (
                         b"%window-add ",
@@ -538,14 +775,13 @@ class Controller:
             try:
                 await asyncio.wait_for(self.dirty.wait(), RECHECK)
             except TimeoutError:
-                self.refresh_sizes = True
+                self.sizes.refresh = True
             await asyncio.sleep(0.12)
             self.dirty.clear()
             try:
-                async with self.lock:
-                    await self.reconcile()
+                self.ready = await self.reconcile()
+                await self.update_recovery()
                 self.last_error = None
-                self.ready = True
                 backoff = 1
             except (Unavailable, OSError, ValueError, KeyError) as exc:
                 self.ready = False
@@ -577,6 +813,7 @@ class Controller:
             server.close()
             for writer in list(self.clients):
                 writer.close()
+            await self.sizes.close()
             for task in (events, self.tmux_task):
                 if task:
                     task.cancel()
