@@ -2,7 +2,7 @@
 
 import re
 
-from .backends import Unavailable, desktop_redirect, tmux
+from .backends import Unavailable, desktop_redirect, tmux, valid_key
 
 
 def keys(source, generation, prefixes):
@@ -67,7 +67,7 @@ def keys(source, generation, prefixes):
     return root, commands
 
 
-def setup(target, sid, control, tty, prefixes):
+def setup(target, sid, control, tty, prefixes, native=None):
     source, wid = target["source"], target["wid"]
     root, commands = keys(source, target["generation"], prefixes)
     for option, value in (
@@ -100,11 +100,15 @@ def setup(target, sid, control, tty, prefixes):
         return f"display-message -c {control} trb-{message}"
 
     redirect = desktop_redirect(source, tty)
-    hook(
-        "client-attached",
-        f"if-shell -F '#{{==:#{{hook_client}},{tty}}}' "
-        "{ " + notify("ready") + " } { " + redirect + " }",
-    )
+    if native:
+        commands.extend(native.setup())
+        hook("client-attached", redirect)
+    else:
+        hook(
+            "client-attached",
+            f"if-shell -F '#{{==:#{{hook_client}},{tty}}}' "
+            "{ " + notify("ready") + " } { " + redirect + " }",
+        )
     hook("client-session-changed", redirect)
     # This also covers commands issued outside the key table. tmux sets the
     # hook target to the exact linked window even for detached new-window.
@@ -115,12 +119,13 @@ def setup(target, sid, control, tty, prefixes):
     )
     # unlink-window (without -k) refuses to remove the last link to a job.
     # Leave unexpected jobs intact even if the relay dies or a move fails.
-    hook(
-        "client-detached",
-        f"if-shell -F '#{{==:#{{session_attached}},0}}' 'unlink-window -t {sid}:'",
-    )
-    for event in ("client-focus-in", "client-focus-out", "client-active"):
-        hook(event, notify(event))
+    if not native:
+        hook(
+            "client-detached",
+            f"if-shell -F '#{{==:#{{session_attached}},0}}' 'unlink-window -t {sid}:'",
+        )
+        for event in ("client-focus-in", "client-focus-out", "client-active"):
+            hook(event, notify(event))
     # swap-window emits no normal tmux event. Guard at the server boundary
     # so a swapped helper cannot keep forwarding input to its new window.
     commands.extend(
@@ -136,6 +141,38 @@ def setup(target, sid, control, tty, prefixes):
         ]
     )
     return commands
+
+
+async def preserve_legacy_jobs(generation, links):
+    """Protect a last 2.0 link if the source vanished before first upgrade."""
+    if not valid_key(generation):
+        return
+    fmt = (
+        "#{@trb_internal} #{@trb_origin} #{window_linked} #{window_id} #{@trb_key} #{session_name}"
+    )
+    for row in (await tmux("list-windows", "-a", "-F", fmt)).splitlines():
+        fields = row.split(" ", 5)
+        if fields[:3] != ["view", "", "0"] or len(fields) != 6:
+            continue
+        wid, key, name = fields[3:]
+        if (
+            not valid_key(key)
+            or not re.fullmatch(r"@\d+", wid)
+            or not re.fullmatch(r"rx-[a-f0-9]{10}", name)
+            or links.get(key, {}).get("wid") != wid
+        ):
+            continue
+        # The old relay uses destroy-unattached. It will leave as soon
+        # as the new watcher tells it that this binding has retired.
+        await tmux(
+            "if-shell",
+            "-Ft",
+            "=" + name + ":" + wid,
+            "#{==:#{@trb_internal}/#{@trb_origin}/#{@trb_key},view//" + key + "}",
+            f"set-option -t {name} destroy-unattached off ; "
+            f"set-option -t {name} @trb_origin {generation} ; "
+            f"set-option -t {name} @trb_view {key}",
+        )
 
 
 async def upgrade(target):

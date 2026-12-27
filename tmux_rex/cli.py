@@ -49,7 +49,8 @@ def main():
     commands.add_parser("restore", help="reconcile missing views, including the last closed block")
     commands.add_parser("recover", help="recover an archived window").add_argument("window")
     commands.add_parser("relay", help="run a managed Rex terminal").add_argument("key")
-    commands.add_parser("shell", help="join if this shell belongs to the managed session")
+    shell = commands.add_parser("shell", help="join if this shell belongs to the managed session")
+    shell.add_argument("--prepare", type=int, metavar="PID", help=argparse.SUPPRESS)
     args = parser.parse_args()
     logging.basicConfig(format="%(levelname)s %(message)s", level=logging.INFO)
     try:
@@ -59,7 +60,7 @@ def main():
             asyncio.run(daemon(args))
             return 0
         if args.command in ("relay", "shell"):
-            return asyncio.run(relay(getattr(args, "key", None)))
+            return relay(getattr(args, "key", None), getattr(args, "prepare", None))
         request = {"action": args.command, "window": getattr(args, "window", None)}
         with connect(request) as sock, sock.makefile("rb") as stream:
             result = json.loads(stream.readline())

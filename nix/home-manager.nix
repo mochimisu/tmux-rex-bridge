@@ -103,7 +103,7 @@ in {
         };
         Service = {
           ExecStart = lib.escapeShellArgs watch;
-          # The controller passes the resolved socket to its relays. An
+          # The controller passes the resolved socket to each launcher. An
           # overridden package must see the same server as login shells.
           Environment = lib.optional secure "TMUX_TMPDIR=%t";
           Restart = "on-failure";

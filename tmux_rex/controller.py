@@ -5,7 +5,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -24,11 +23,11 @@ from .common import (
     tmux_env,
     token,
 )
+from .native import DRIFT, EVENTS, Terminals
 from .relay import stop
 from .visibility import SizeMonitor
 
 LOG = logging.getLogger("tmux-rex-bridge")
-BLOCK = re.compile(r"block:[a-f0-9-]+")
 RECHECK = 45
 JOIN_GRACE = 30
 UNDO_GRACE = 65
@@ -48,6 +47,8 @@ class Controller:
         self.lock = asyncio.Lock()
         self.dirty = asyncio.Event()
         self.dirty.set()
+        self.native = Terminals(self.state["owner"])
+        # Retain live 2.0 and 2.1 relays during rolling upgrades.
         self.viewers = {}
         self.attached = set()
         self.legacy = {}
@@ -70,24 +71,36 @@ class Controller:
         self.clients = set()
         self.streams = set()
 
+    def connected(self, block):
+        return block in self.attached or block in self.native.views
+
+    def watching(self, block):
+        return block in self.viewers or block in self.native.views or block in self.native.pending
+
     def status(self):
         known = {link.get("block") for link in self.links.values()}
         unmatched = self.unmatched - known
+        waiting = self.hidden_since is not None or any(
+            block in self.missing and self.watching(block) for block in known
+        )
         return {
             "ready": self.ready,
             "healthy": self.ready
             and {"tmux", "rex"} <= self.streams
+            and not waiting
             and not self.recovery_error
             and not self.last_error
             and not self.failures
             and not unmatched
             and not self.sizes.failures
             and not self.sizes.error
+            and (not self.native.views or self.native.guard_pid is not None)
             and all(
-                link.get("block") in self.attached or link.get("parked")
+                self.connected(link.get("block")) or link.get("parked")
                 for link in self.links.values()
             ),
-            "waiting_for_undo": self.hidden_since is not None,
+            "native_guard": self.native.guard_pid is not None,
+            "waiting_for_undo": waiting,
             "recoverable": [
                 {"window": r.wid, "session": r.sid, "orphan": r.orphan}
                 for r in self.recovery.values()
@@ -105,11 +118,13 @@ class Controller:
                     "key": key,
                     "window": link.get("wid"),
                     "block": link.get("block"),
-                    "connected": link.get("block") in self.attached,
-                    "legacy_relay": link.get("block") in self.legacy
+                    "connected": self.connected(link.get("block")),
+                    "native": link.get("block") in self.native.views,
+                    "legacy_relay": link.get("block") in self.viewers
                     or link.get("block") in self.upgrade_errors,
                     "upgrade_error": self.upgrade_errors.get(link.get("block")),
-                    "sizing": self.viewers.get(link.get("block"), (None, False))[1],
+                    "sizing": link.get("block") in self.native.sizing
+                    or self.viewers.get(link.get("block"), (None, False))[1],
                     "pending_close": bool(link.get("parked") or link.get("block") in self.closes),
                     "parked": bool(link.get("parked")),
                     "transferred_to": link.get("moved"),
@@ -124,6 +139,7 @@ class Controller:
 
     def apply_sizes(self):
         allowed = self.sizes.visibility.targets(self.layout) if "rex" in self.streams else set()
+        self.native.apply(allowed, None if self.sizes.initial else self.sizes.visibility.app_tag())
         for block, (writer, old) in list(self.viewers.items()):
             current = block in allowed
             if current != old and not writer.is_closing():
@@ -131,6 +147,7 @@ class Controller:
                 self.viewers[block] = (writer, current)
 
     def release(self, block):
+        self.native.release(block)
         self.legacy.pop(block, None)
         self.upgrade_errors.pop(block, None)
         self.sizes.forget(block)
@@ -146,18 +163,24 @@ class Controller:
         src = await backend.source(
             self.config, self.state.get("generation"), self.state.get("source_name")
         )
-        if src != self.src or self.tmux_task is None or self.tmux_task.done():
+        changed = src != self.src
+        self.src = src
+        if changed or self.tmux_task is None or self.tmux_task.done():
             if self.tmux_task:
                 self.tmux_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self.tmux_task
-            self.src = src
-            self.tmux_task = asyncio.create_task(self.tmux_events(src))
+            started = asyncio.Event()
+            self.tmux_task = asyncio.create_task(self.tmux_events(src, started))
+            await started.wait()
+            if not self.native.control:
+                raise Unavailable("Waiting for the tmux control channel")
         if src.generation != self.state.get("generation"):
             # Numeric tmux IDs restart at zero. Never bind a stale relay to
             # the same number in a different server.
             old = self.state.get("generation")
             if old:
+                await helpers.preserve_legacy_jobs(old, self.links)
                 self.state.setdefault("previous_generations", []).append(old)
                 self.again(1)
             self.state["generation"] = src.generation
@@ -215,7 +238,7 @@ class Controller:
             if any(
                 not link.get("moved")
                 and not link.get("parked")
-                and (key in live or link.get("block") in self.viewers)
+                and (key in live or self.watching(link.get("block")))
                 for key, link in self.links.items()
             ):
                 now = time.monotonic()
@@ -295,7 +318,7 @@ class Controller:
     async def check_unbound(self, link, entry):
         """An unhooked login shell can take a restored terminal's place."""
         block = link["block"]
-        if block in self.viewers or entry.get("placement") != "placed":
+        if self.watching(block) or entry.get("placement") != "placed":
             self.unbound.pop(block, None)
             return
         if block not in self.unbound:
@@ -331,6 +354,9 @@ class Controller:
     async def reconcile(self):
         async with self.lock:
             src = await self.ensure_source()
+            if self.native.control:
+                await self.native.refresh(src, self.links)
+                self.apply_sizes()
             instance = await self.ensure_rex()
             if not instance:
                 return False
@@ -393,7 +419,7 @@ class Controller:
         self.registry.save_if_changed()
         # Size reports are optional telemetry. They cannot block a relay's
         # admission or make another window unhealthy.
-        await self.sizes.update(self.sid, self.links, blocks)
+        await self.sizes.update(self.sid, self.links, blocks, self.native.focus, self.layout)
         return True
 
     async def reconcile_link(self, key, snapshot):
@@ -413,7 +439,7 @@ class Controller:
             owner=owner,
             session=self.sid,
             closed=block in self.closes,
-            live=block in self.viewers or key in snapshot.live,
+            live=self.watching(block) or key in snapshot.live,
             recent=now - self.missing.get(block, now) < 2,
             last=len(windows) == 1,
         )
@@ -490,7 +516,7 @@ class Controller:
 
     async def join(self, request):
         block = request["block"]
-        if not BLOCK.fullmatch(block) or block in self.state.get("preserved", []):
+        if not backend.BLOCK.fullmatch(block) or block in self.state.get("preserved", []):
             return {"action": "skip"}
         if block in self.state.get("retired", []):
             return {"action": "release"}
@@ -499,8 +525,13 @@ class Controller:
         key = next((k for k, link in self.links.items() if link.get("block") == block), None)
         if request.get("key") and request["key"] != key:
             return {"action": "skip"}
-        if block in self.viewers:
-            return {"action": "retry" if key and request.get("key") else "skip"}
+        if self.watching(block):
+            # A restored shell can queue a join before the watcher sees its
+            # old PTY exit. Never fall through to a prompt on a stale snapshot.
+            if key and (request.get("protocol") == 3 or request.get("key")):
+                self.dirty.set()
+                return {"action": "retry"}
+            return {"action": "skip"}
         # Only new interactive shells in the managed session can create a
         # window. A known block can move and reconnect by its exact identity.
         result = await api("session.list_blocks", session_id=self.sid)
@@ -548,7 +579,7 @@ class Controller:
             "key": key,
         }
         # Legacy relays compare the entire response across watcher upgrades.
-        if request.get("protocol") == 2 and self.src.socket:
+        if request.get("protocol") in (2, 3) and self.src.socket:
             response["tmux_socket"] = self.src.socket
         return response
 
@@ -582,7 +613,17 @@ class Controller:
                 if action != "join":
                     return
                 block = request["block"]
+                if request.get("protocol") == 3 and not backend.valid_terminal(
+                    block, request.get("tty"), request.get("pid")
+                ):
+                    raise Unavailable("Invalid terminal identity")
                 response = await self.join(request)
+                if request.get("protocol") == 3 and response["action"] == "bind":
+                    response.update(await self.native.provision(self.src, response, request))
+                    writer.write(encode(response))
+                    self.again(0.2)
+                    self.again(15.1)
+                    return
                 writer.write(encode(response))
                 if response["action"] != "bind":
                     return
@@ -729,18 +770,64 @@ class Controller:
                 await stop(proc)
             await asyncio.sleep(2)
 
-    async def tmux_events(self, src):
+    async def tmux_events(self, src, started):
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                *tmux_command("-C", "attach-session", "-E", "-f", "no-output", "-t", src.session),
+                *tmux_command(
+                    "-N",
+                    "-C",
+                    "attach-session",
+                    "-E",
+                    "-f",
+                    "no-output",
+                    "-t",
+                    src.session,
+                    ";",
+                    "display-message",
+                    "-p",
+                    "trb-watch:#{client_name}:#{session_id}:#{@trb_generation}",
+                ),
                 env=tmux_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
+            async with asyncio.timeout(6):
+                while line := await proc.stdout.readline():
+                    if line.startswith(b"trb-watch:"):
+                        _, name, sid, generation = line.strip().decode().split(":")
+                        if (sid, generation) != (src.session, src.generation):
+                            raise Unavailable("Incorrect tmux control target")
+                        await self.native.connect(src, name, proc.stdin)
+                        break
+                else:
+                    return
             self.streams.add("tmux")
+            started.set()
+            self.dirty.set()
             while line := await proc.stdout.readline():
+                if line.startswith(b"%message trb-"):
+                    event, _, key = (
+                        line.removeprefix(b"%message trb-")
+                        .decode(errors="replace")
+                        .strip()
+                        .partition(":")
+                    )
+                    if event in EVENTS:
+                        block = self.links.get(key, {}).get("block")
+                        if block in self.native.views or block in self.native.pending:
+                            corrected = self.sizes.visibility.report(block, event, self.layout)
+                            if corrected:
+                                self.native.correct_focus(block, corrected)
+                            self.apply_sizes()
+                    continue
+                if line.startswith((b"%client-detached ", b"%client-session-changed ")):
+                    self.dirty.set()
+                if line.startswith(b"%client-session-changed "):
+                    # The guard may itself be between clients. Check all
+                    # marked terminals even when the old helper is gone.
+                    self.native.command(f"run-shell -C '{DRIFT}'")
                 # 2.0 relays do not watch their own session-change events.
                 if self.legacy and line.startswith(b"%client-session-changed "):
                     fields = line.split()
@@ -757,15 +844,19 @@ class Controller:
                         b"%window-add ",
                         b"%window-close ",
                         b"%window-renamed ",
+                        b"%session-window-changed ",
                         b"%session-renamed ",
                         b"%session-changed ",
                     )
                 ):
                     self.dirty.set()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, Unavailable) as exc:
             LOG.warning("Reconnecting tmux control stream (%s)", type(exc).__name__)
         finally:
             self.streams.discard("tmux")
+            self.native.disconnect()
+            self.sizes.reset()
+            started.set()
             await stop(proc)
             self.again(1)
 

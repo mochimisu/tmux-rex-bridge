@@ -5,10 +5,14 @@ import json
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .common import encode, executable, rex_command, tmux_command, tmux_env, token
+
+BLOCK = re.compile(r"block:[a-f0-9-]+")
+TTY = re.compile(r"/dev/[a-zA-Z0-9._/-]+")
 
 
 class Unavailable(Exception):
@@ -64,7 +68,8 @@ async def api(method, **kwargs):
 class Source:
     session: str
     generation: str
-    name: str
+    # Renaming a session leaves the existing control connection valid.
+    name: str = field(compare=False)
     socket: str | None = None
 
 
@@ -76,7 +81,19 @@ class Window:
 
 
 def valid_key(value):
-    return re.fullmatch("[0-9a-f]{32}", value or "") is not None
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) is not None
+
+
+def valid_terminal(block, tty, pid):
+    """The controller and launcher accept the same literal PTY identity."""
+    return (
+        isinstance(block, str)
+        and BLOCK.fullmatch(block) is not None
+        and isinstance(tty, str)
+        and TTY.fullmatch(tty) is not None
+        and type(pid) is int
+        and pid > 0
+    )
 
 
 def title(value):
@@ -96,7 +113,9 @@ async def sources():
     result = []
     for row in lines.split("\n"):
         sid, generation, internal, path, name = row.split("\t", 4)
-        if not internal and not re.fullmatch(r"rx-(closed-\d+|[a-f0-9]{10})", name):
+        if not internal and not re.fullmatch(
+            r"rx-(closed-\d+|guard-[a-f0-9]{12}|[a-f0-9]{10})", name
+        ):
             result.append(Source(sid, generation, name, path))
     return result
 
@@ -204,7 +223,11 @@ def desktop_redirect(source, tty=None):
     # A desktop can already have switched away by the time a hook runs.
     # Check that the moving client still occupies the internal session and
     # target it by name. Other clients, including the relay, stay put.
-    still_here = "#{L:#{?#{&&:#{==:#{client_name},#{hook_client}},#{==:#{client_session},#{hook_session_name}}},1,}}"
+    still_here = (
+        "#{L:#{?#{&&:#{==:#{client_name},#{hook_client}},"
+        "#{&&:#{==:#{client_session},#{hook_session_name}},"
+        "#{&&:#{==:#{client_control_mode},0},#{==:#{I/e:TRB_NATIVE_VIEW},}}}},1,}}"
+    )
     external = "#{m:/dev/*,#{hook_client}}"
     if tty:
         external = f"#{{&&:{external},#{{!=:#{{hook_client}},{tty}}}}}"
@@ -299,8 +322,18 @@ class Recovery:
     wid: str
     generation: str
     orphan: bool
+    guard_owner: str | None = None
 
     def guard(self):
+        if self.guard_owner:
+            # A user hook may have inserted an unrelated job before the
+            # guard installed its window-linked rule. Never move the guard.
+            return (
+                "#{&&:#{==:#{@trb_internal},guard-" + self.guard_owner + "},"
+                "#{&&:#{==:#{@trb_origin}," + self.generation + "},"
+                "#{&&:#{@trb_guard_window},"
+                "#{&&:#{!=:#{window_id},#{@trb_guard_window}},#{==:#{window_linked},0}}}}}"
+            )
         if self.orphan:
             return (
                 "#{&&:#{==:#{@trb_internal},view},"
@@ -313,18 +346,48 @@ async def recoverable(generations):
     """Only consider recovery sessions created by this registry's generations."""
     fmt = (
         "#{session_id}\t#{window_id}\t#{@trb_internal}\t#{@trb_origin}\t#{@trb_view}"
-        "\t#{session_attached}\t#{window_linked}\t#{@trb_key}\t#{session_name}"
+        "\t#{session_attached}\t#{window_linked}\t#{@trb_key}\t#{@trb_owner}\t#{@trb_joined}"
+        "\t#{session_created}\t#{@trb_guard_window}\t#{session_name}"
     )
     rows = await tmux("list-windows", "-a", "-F", fmt)
     result = {}
     for row in rows.splitlines():
-        sid, wid, internal, origin, bound, clients, linked, key, name = row.split("\t", 8)
+        (
+            sid,
+            wid,
+            internal,
+            origin,
+            bound,
+            clients,
+            linked,
+            key,
+            owner,
+            joined,
+            created,
+            guard,
+            name,
+        ) = row.split("\t", 12)
+        if internal.startswith("guard-"):
+            guard_owner = internal.removeprefix("guard-")
+            if (
+                valid_key(guard_owner)
+                and origin in generations
+                and valid_key(origin)
+                and re.fullmatch(r"@\d+", guard)
+                and wid != guard
+                and linked == "0"
+            ):
+                result[wid] = Recovery(sid, wid, origin, True, guard_owner)
+            continue
         if internal == "view":
             if clients != "0" or not valid_key(bound) or origin not in generations:
                 continue
-            if linked == "1" and key == bound:
-                # An old helper may own both a stray job and a redundant
-                # source link. Drop only the redundant link, never its job.
+            if linked == "1" and (key == bound or (owner and joined)):
+                if owner and not joined and time.time() - int(created) < 15:
+                    # The launcher can still be between admission and exec.
+                    continue
+                # A swap can leave two aliases of the same surviving job.
+                # Drop only a redundant link, never the final one.
                 guard = Recovery(sid, wid, origin, True).guard()
                 await tmux(
                     "if-shell", "-Ft", sid + ":" + wid, guard, f"unlink-window -t '{sid}:{wid}'"
@@ -346,6 +409,8 @@ async def recoverable(generations):
 
 async def route_recovery(src, entry):
     """Old redirects must not point at a dead source session."""
+    if entry.guard_owner:
+        return  # Its redirect already follows the current source.
     redirect = desktop_redirect(src.session)
     await tmux(
         "if-shell",

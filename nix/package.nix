@@ -9,7 +9,7 @@
 }:
 stdenvNoCC.mkDerivation {
   pname = "tmux-rex-bridge";
-  version = "2.1.1";
+  version = "2.2.0";
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -25,8 +25,8 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/libexec" "$out/share/tmux-rex-bridge"
     cp -r bridge tmux_rex "$out/libexec/"
-    # The store is read-only at runtime. Compile once so each per-window
-    # process can start without allocating a compiler for the same modules.
+    # The store is read-only at runtime. Precompile the controller and
+    # the short-lived launcher that execs tmux in each new Rex terminal.
     ${python3}/bin/python3 -Es -m compileall -q --invalidation-mode checked-hash "$out/libexec/tmux_rex"
     install -m644 rex.zsh "$out/share/tmux-rex-bridge/interactive.sh"
     install -m644 tmux.conf "$out/share/tmux-rex-bridge/tmux.conf"

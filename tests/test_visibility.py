@@ -37,6 +37,22 @@ class VisibilityTest(unittest.TestCase):
         self.view.resize("p", "c", 200)
         self.assertEqual(self.view.targets(self.layout), {"a", "b"})
 
+    def test_blurred_split_cannot_reclaim_the_grid_after_reconnect(self):
+        tag = self.view.app_tag()
+        self.view.resume({"a": "out/" + tag}, self.layout)
+        self.view.resize("p", "b")
+        self.assertFalse(self.view.targets(self.layout))
+        self.view.resume({"b": "in/" + tag, "a": "out/" + tag}, self.layout)
+        self.view.resize("p", "c")
+        self.assertEqual(self.view.targets(self.layout), {"a", "b"})
+
+    def test_previous_app_cannot_reclaim_focus_on_reload(self):
+        old = self.view.app_tag()
+        self.view.update_apps([{**self.phone, "client_id": "another"}])
+        self.view.resume({"a": "in/" + old, "c": "out/" + old}, self.layout)
+        self.view.resize("another", "c")
+        self.assertEqual(self.view.targets(self.layout), {"c"})
+
     def test_late_sizes_and_non_app_clients(self):
         self.view.update_apps([self.phone, {"client_id": "cli", "info": {"kind": "cli"}}])
         self.view.requested("c", [{"client_id": "p", "updated_at": "2026-01-02T00:00:00Z"}])
@@ -75,6 +91,36 @@ class VisibilityTest(unittest.TestCase):
         self.view.disconnect("p")
         self.view.update_apps([self.phone])
         self.assertFalse(self.view.targets(self.layout))
+
+    def test_batched_focus_keeps_each_terminal_in_order(self):
+        with patch("tmux_rex.visibility.time.monotonic", return_value=1):
+            for block, action in (("a", "in"), ("c", "in"), ("c", "out")):
+                self.view.report(block, "client-focus-" + action, self.layout)
+        self.assertEqual(self.view.targets(self.layout), {"a", "b"})
+        self.view.report("a", "client-focus-out", self.layout)
+        self.assertFalse(self.view.targets(self.layout))
+
+    def test_missing_blur_from_an_old_tab_cannot_reclaim_focus(self):
+        with patch("tmux_rex.visibility.time.monotonic", return_value=1):
+            self.view.report("a", "client-focus-in", self.layout)
+        with patch("tmux_rex.visibility.time.monotonic", return_value=5):
+            self.view.report("c", "client-focus-in", self.layout)
+            self.view.report("c", "client-focus-out", self.layout)
+        self.assertFalse(self.view.targets(self.layout))
+
+    def test_superseded_focus_expires_with_the_app_or_block(self):
+        for remove in ("app", "block"):
+            with self.subTest(remove=remove):
+                self.view.report("a", "client-focus-in", self.layout)
+                self.view.report("c", "client-focus-in", self.layout)
+                if remove == "app":
+                    self.view.disconnect("p")
+                    self.view.update_apps([self.phone])
+                    self.view.report("c", "client-focus-in", self.layout)
+                else:
+                    self.view.targets({"windows": [tab("c")]})
+                self.view.report("c", "client-focus-out", self.layout)
+                self.assertFalse(self.view.targets(self.layout))
 
     def test_background_siblings_cannot_replace_a_different_hint(self):
         self.view.report("a", "client-focus-in", self.layout)

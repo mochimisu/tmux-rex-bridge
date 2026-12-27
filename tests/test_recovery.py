@@ -11,7 +11,7 @@ from unittest.mock import patch
 from tmux_rex.backends import Source, Unavailable, Window, block_sessions
 from tmux_rex.bindings import Action, plan
 from tmux_rex.controller import Controller
-from tmux_rex.relay import same_binding
+from tmux_rex.relay import attach_argv, request_view
 
 
 class Recovery(unittest.IsolatedAsyncioTestCase):
@@ -43,6 +43,37 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ctl.status()["ready"])
         ctl.recovery_error = None
         self.assertTrue(ctl.status()["healthy"])
+
+    async def test_restored_shell_waits_for_stale_native_view_to_retire(self):
+        ctl = self.controller
+        ctl.ready = True
+        ctl.links["key"] = {"wid": "@0", "block": "block:abcd"}
+        ctl.native.views["block:abcd"] = object()
+        self.assertFalse(ctl.status()["healthy"])
+        ctl.dirty.clear()
+        self.assertEqual(
+            await ctl.join({"block": "block:abcd", "protocol": 3, "key": None}),
+            {"action": "retry"},
+        )
+        self.assertTrue(ctl.dirty.is_set())
+
+    async def test_shell_waits_for_compatible_watcher_after_legacy_claim(self):
+        key = "c" * 32
+        old = {"action": "bind", "key": key, "source": "$0", "wid": "@0"}
+        new = {**old, "view": "rx-0123456789", "guard": 443}
+        with (
+            patch("tmux_rex.relay.register", side_effect=[old, OSError(), new]) as register,
+            patch("tmux_rex.relay.asyncio.sleep"),
+        ):
+            self.assertEqual(await request_view("block:abc", None, "/dev/pts/12", 333), new)
+            self.assertEqual(register.call_args.args[0]["key"], key)
+        with (
+            patch("tmux_rex.relay.register", side_effect=[old, {**new, "key": "a" * 32}]),
+            patch("tmux_rex.relay.asyncio.sleep"),
+        ):
+            self.assertEqual(
+                await request_view("block:abc", None, "/dev/pts/12", 333), {"action": "release"}
+            )
 
     async def test_size_refresh_survives_cancellation_and_immediate_reconnect(self):
         sizes = self.controller.sizes
@@ -134,13 +165,37 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             ):
                 await block_sessions({"block:aa"})
 
-    def test_protocol_compares_identity_fields_only(self):
-        orig = {"action": "bind", "source": "$0", "wid": "@1", "generation": "abc", "key": "test"}
-        extended = {**orig, "tmux_socket": "/tmp/a", "protocol": 2}
-        self.assertTrue(same_binding(orig, extended))
-        self.assertTrue(same_binding(extended, orig))
-        self.assertFalse(same_binding(extended, {**extended, "tmux_socket": "/tmp/b"}))
-        self.assertFalse(same_binding(orig, {**extended, "generation": "new"}))
+    def test_attachment_uses_verified_target_and_explicit_socket(self):
+        key = "a" * 32
+        target = {
+            "wid": "@1",
+            "generation": "b" * 32,
+            "key": key,
+            "tmux_socket": "/tmp/a socket",
+            "view": "rx-0123456789",
+            "guard": 45678,
+        }
+        args = ("block:abcd", "/dev/pts/8", 1234, key)
+        argv = attach_argv(target, *args)
+        self.assertEqual(argv[1:3], ["-S", "/tmp/a socket"])
+        for block, tty, pid in (
+            ("block:abcd", "/dev/pts/8", True),
+            ("block:abcd", "/dev/pts/8", 0),
+            ("block:abcd", "/dev/pts/8\n", 1234),
+            ("block:abcd;", "/dev/pts/8", 1234),
+        ):
+            with self.assertRaises(Unavailable):
+                attach_argv(target, block, tty, pid, key)
+        for field, value in (
+            ("key", "c" * 32),
+            ("generation", "invalid"),
+            ("tmux_socket", ""),
+            ("view", "0"),
+            ("guard", None),
+            ("wid", "@2;display"),
+        ):
+            with self.assertRaises(Unavailable):
+                attach_argv({**target, field: value}, *args)
 
     async def test_failed_size_does_not_block_other_views(self):
         ctl = self.controller

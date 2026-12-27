@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -163,7 +164,7 @@ class Sandbox(unittest.TestCase):
                 return {entry["window"]: entry["block"] for entry in links}
 
         try:
-            # Each real Rex block starts a PTY and two tmux clients. Allow
+            # Each real Rex block starts a PTY and a tmux client. Allow
             # slower runners (including ARM emulation) a per-window budget.
             return wait_for(ready, 15 + 3 * count)
         except AssertionError:
@@ -193,7 +194,22 @@ class Sandbox(unittest.TestCase):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         resize(master, 145, 53)
+        self.consume_display(master)
         return master, self.terminal(slave, ["tmux", "-S", self.sock, "attach-session", *args])
+
+    def consume_display(self, master):
+        # Act like a real terminal. Without a reader, redraws fill the
+        # PTY, and tmux can stall on flush or stop processing test input.
+        def read_display():
+            try:
+                while os.read(master, 65536):
+                    pass
+            except OSError:
+                pass  # Linux reports EIO on the last slave close.
+
+        thread = threading.Thread(target=read_display, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 1)
 
     def terminal(self, slave, args, **env):
         # Establish a controlling terminal in a fresh interpreter. A Python

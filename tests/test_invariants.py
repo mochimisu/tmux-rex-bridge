@@ -122,6 +122,14 @@ class BridgeInvariants(Sandbox):
         wait_for(lambda: len(self.status()["recoverable"]) == 2)
         self.assertEqual(self.status()["tmux_session"], "0")
         self.assertEqual({item["window"] for item in self.status()["recoverable"]}, set(links))
+        guard = next(
+            name
+            for name in self.tmux("list-sessions", "-F", "#{session_name}").splitlines()
+            if name.startswith("rx-guard-")
+        )
+        _, client = self.desktop("-t", "=" + guard)
+        wait_for(lambda: self.client_info(client) == "0 on")
+        stop(client)
         for item in self.status()["recoverable"]:
             _, client = self.desktop("-t", item["session"])
             wait_for(lambda client=client: self.client_info(client) == "0 on")
@@ -249,17 +257,30 @@ class BridgeInvariants(Sandbox):
     def test_swapping_helpers_never_swaps_destinations(self):
         original = self.two_windows()
         pids = self.source_windows()
-        rows = self.tmux("list-sessions", "-F", "#{session_id} #{@trb_bound}")
-        views = [row.split()[0] for row in rows.splitlines() if "@" in row]
-        self.tmux("swap-window", "-s", views[0] + ":", "-t", views[1] + ":")
-        wait_for(
-            lambda: all(
-                not row["connected"] or row["block"] not in original.values()
-                for row in self.status()["links"]
+
+        def helpers():
+            rows = self.tmux("list-sessions", "-F", "#{session_id} #{@trb_bound}")
+            return [row.split()[0] for row in rows.splitlines() if "@" in row]
+
+        for _ in range(2):
+            left, right = helpers()
+            self.tmux("swap-window", "-s", left + ":", "-t", right + ":")
+            wait_for(
+                lambda original=original: all(
+                    not row["connected"] or row["block"] not in original.values()
+                    for row in self.status()["links"]
+                )
             )
-        )
-        self.assertEqual(set(self.links(2)), set(original))
-        self.assertEqual(self.source_windows(), pids)
+            original = self.links(2)
+            self.assertEqual(set(original), set(pids))
+            self.assertEqual(self.source_windows(), pids)
+            self.assertEqual(len(helpers()), 2)
+        self.tmux("kill-session", "-t", "=0")
+        wait_for(lambda: {r["window"] for r in self.status()["recoverable"]} == set(pids))
+        for wid in pids:
+            self.run_cmd(BRIDGE, "recover", wid)
+        self.links(3)
+        self.assertLessEqual(pids.items(), self.source_windows().items())
 
     def test_broken_out_job_survives_view_close(self):
         links = self.two_windows()

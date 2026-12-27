@@ -49,9 +49,11 @@ class Visibility:
         self.hints = {}
         self.requests = {}
         self.focus = {}
+        self.recent_focus = {}
         self.blurred = {}
 
     def disconnect(self, client):
+        self.recent_focus.clear()
         self.apps.discard(client)
         self.hints.pop(client, None)
         self.requests.pop(client, None)
@@ -60,6 +62,8 @@ class Visibility:
 
     def update_apps(self, clients):
         online = app_ids(clients)
+        if online != self.apps:
+            self.recent_focus.clear()
         for client in self.apps - online:
             self.disconnect(client)
         self.apps = online
@@ -85,6 +89,7 @@ class Visibility:
                 self.hints[client] = (stamp, block)
 
     def report(self, block, event, layout=None):
+        """Return a corrected foreground block if PTY events arrived out of order."""
         if event == "client-focus-in":
             # DECSET 1004 has no client ID. With more than one app, only
             # associate the event when its size request identifies a client.
@@ -95,11 +100,14 @@ class Visibility:
             )
             if len(candidates) == 1:
                 client = next(iter(candidates))
+                if len(self.apps) == 1:
+                    self.recent_focus[block] = time.monotonic()
                 self.focus[client] = block
                 self.blurred.get(client, set()).difference_update(
                     visible(layout or {}, block) | {block}
                 )
         elif event == "client-focus-out":
+            self.recent_focus.pop(block, None)
             group = visible(layout or {}, block) | {block}
             for client in self.apps:
                 focused = self.focus.get(client)
@@ -116,8 +124,45 @@ class Visibility:
                     # Keep a watermark. Otherwise the next audit can resurrect
                     # a hidden tab from the same stale server-side request.
                     self.hints[client] = (time.time(), None)
+                    # Separate PTYs preserve order within a block only. A
+                    # fast switch can arrive as A-in, B-in, B-out. Consider
+                    # only explicit reports in the same short burst. An old
+                    # unmatched focus must never revive a background tab.
+                    cutoff = time.monotonic() - 0.1
+                    pending = [
+                        b
+                        for b, at in self.recent_focus.items()
+                        if at >= cutoff and b not in self.blurred.get(client, ())
+                    ]
+                    if len(pending) == 1 and visible(layout or {}, pending[0]):
+                        self.focus[client] = pending[0]
+                        return pending[0]
         elif event == "client-active" and len(self.apps) == 1 and not self.focus:
             self.resize(next(iter(self.apps)), block)
+
+    def app_tag(self):
+        """An opaque, tmux-safe identifier for the sole connected app."""
+        return next(iter(self.apps)).encode().hex() if len(self.apps) == 1 else "-"
+
+    def resume(self, signals, layout):
+        """Rebuild explicit focus before replaying Rex's desired sizes."""
+        # Terminal focus has no client ID. Never guess between apps.
+        if len(self.apps) != 1 or self.focus:
+            return
+        active = []
+        tag = self.app_tag()
+        for block, signal in signals.items():
+            action, _, client = signal.partition("/")
+            if client != tag:
+                continue
+            if action == "out":
+                self.report(block, "client-focus-out", layout)
+            elif action == "in" and visible(layout, block):
+                active.append(block)
+        # A late blur from a sibling must not hide the focused split.
+        if len(active) == 1:
+            self.report(active[0], "client-focus-in", layout)
+            self.recent_focus.clear()  # A saved report has no arrival time.
 
     def targets(self, layout):
         result = set()
@@ -127,6 +172,8 @@ class Visibility:
             for layer in window.get("layers") or []
             for b in layer.get("blocks", [])
         }
+        for block in self.recent_focus.keys() - members:
+            del self.recent_focus[block]
         for client in self.apps:
             blurred = self.blurred.get(client, set())
             blurred.intersection_update(members)
@@ -157,6 +204,7 @@ class SizeMonitor:
             task.cancel()
         self.tasks.clear()
         self.visibility = Visibility()
+        self.initial = True
         self.refresh = True
         self.failures = {}
 
@@ -192,7 +240,7 @@ class SizeMonitor:
             if self.tasks.get(block) is asyncio.current_task():
                 del self.tasks[block]
 
-    async def update(self, session, links, blocks):
+    async def update(self, session, links, blocks, signals=None, layout=None):
         try:
             clients = await backend.api("session.list_clients", session_id=session)
             self.error = None
@@ -204,6 +252,9 @@ class SizeMonitor:
             return
         previous = self.visibility.apps
         self.visibility.update_apps(clients.get("clients") or [])
+        if self.initial:
+            self.visibility.resume(signals or {}, layout or {})
+            self.initial = False
         refresh = self.refresh or bool(self.visibility.apps - previous)
         eligible = {
             link["block"]
